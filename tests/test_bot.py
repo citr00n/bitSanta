@@ -1,0 +1,888 @@
+import asyncio
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
+from aiogram.methods import AnswerCallbackQuery, SendMessage
+from aiogram.types import Update, Message, Chat, User, CallbackQuery, Contact, MessageOriginHiddenUser
+
+from bitsanta.bot import make_router, GIFT_BUDGET, process_cycle
+from bitsanta.store import GameStore
+
+
+class Session(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+        self.fail_target = None
+
+    async def close(self):
+        pass
+
+    async def make_request(self, bot, method, timeout=None):
+        self.sent.append(method)
+        if isinstance(method, AnswerCallbackQuery):
+            return True
+        if isinstance(method, SendMessage) and method.chat_id == self.fail_target:
+            raise TelegramNetworkError(method=method, message='offline')
+        if isinstance(method, SendMessage):
+            return Message(message_id=len(self.sent), date=datetime.now(timezone.utc),
+                           chat=Chat(id=method.chat_id, type='private'), text=method.text)
+        raise AssertionError(type(method))
+
+    async def stream_content(self, *args, **kwargs):
+        if False:
+            yield b''
+
+
+class RegistrationTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.store = GameStore(':memory:')
+        self.session = Session()
+        self.bot = Bot('123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi', session=self.session)
+        self.dp = Dispatcher()
+        self.dp.include_router(make_router(self.store, SimpleNamespace(admin_id=1, invite_code='abcdefghijklmnop'), 'test_bot'))
+        self.n = 0
+
+    async def asyncTearDown(self):
+        self.store.close()
+        await self.bot.session.close()
+
+    async def send(self, text, username='alice', user_id=10, **extra):
+        self.n += 1
+        user = User(id=user_id, is_bot=False, first_name='A', username=username)
+        msg = Message(message_id=self.n, date=datetime.now(timezone.utc), chat=Chat(id=user_id, type='private'), from_user=user, text=text, **extra)
+        await self.dp.feed_update(self.bot, Update(update_id=self.n, message=msg))
+
+    async def click(self, data, username='alice', message_id=None, user_id=10):
+        self.n += 1
+        user = User(id=user_id, is_bot=False, first_name='A', username=username)
+        msg = Message(message_id=message_id or len(self.session.sent), date=datetime.now(timezone.utc), chat=Chat(id=user_id, type='private'), text='screen')
+        query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
+        await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
+
+    async def test_registration(self):
+        await self.send('/start')
+        self.assertIn('bitSanta', self.session.sent[-1].text)
+        await self.click('1:reg:join')
+        self.assertIn('ссылку', self.session.sent[-1].text)
+        await self.send('/start join_1_wrong')
+        await self.click('1:reg:join')
+        self.assertIn('ссылку', self.session.sent[-1].text)
+        await self.send('/start join_1_abcdefghijklmnop')
+        await self.click('1:reg:join')
+        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        await self.send('книга')
+        self.assertEqual(self.store.count(), 0)
+        await self.click('1:reg:accept')
+        await self.send('книга')
+        await self.send('печенье', username=None)
+        self.assertEqual(self.store.count(), 0)
+        await self.send('печенье')
+        self.assertEqual(self.store.count(), 1)
+        self.assertEqual(self.store.participant(10)['wishes'], 'книга')
+        await self.click('1:reg:edit')
+        await self.send('новое')
+        await self.click('1:menu')
+        self.assertEqual(self.store.participant(10)['wishes'], 'книга')
+        await self.click('1:reg:edit')
+        await self.send('новое')
+        await self.send('еда')
+        self.assertEqual(self.store.count(), 1)
+        self.assertEqual(self.store.participant(10)['wishes'], 'новое')
+
+    async def test_late_profile_rejected(self):
+        await self.send('/start join_1_abcdefghijklmnop')
+        await self.click('1:reg:join')
+        await self.click('1:reg:accept')
+        await self.send('книга')
+        self.store.db.execute("UPDATE game SET drawn_at='2026-01-01'")
+        self.store.db.commit()
+        await self.send('печенье')
+        self.assertEqual(self.store.count(), 0)
+
+    async def test_skip_and_stale_buttons(self):
+        await self.send('/start join_1_abcdefghijklmnop')
+        await self.click('1:reg:join')
+        consent_id = len(self.session.sent)
+        await self.click('1:reg:accept', message_id=consent_id + 100)
+        await self.send('книга')
+        self.assertEqual(self.store.count(), 0)
+        await self.click('1:reg:accept', message_id=consent_id)
+        wishes_id = len(self.session.sent)
+        await self.send('x' * 801)
+        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        await self.click('1:reg:skip:wishes', message_id=wishes_id)
+        await self.send('книга')
+        await self.click('1:reg:skip:exclusions')
+        self.assertEqual(self.store.participant(10)['wishes'], 'книга')
+        self.assertEqual(self.store.participant(10)['exclusions'], '')
+
+    async def test_budget_and_cancel_across_profile_screens(self):
+        await self.click('1:rules')
+        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        await self.send('/start join_1_abcdefghijklmnop')
+        await self.click('1:reg:join')
+        self.assertIn('чрезвычайная ситуация', self.session.sent[-1].text)
+        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        await self.click('1:menu')
+        await self.send('книга')
+        self.assertEqual(self.store.count(), 0)
+        await self.send('/start join_1_abcdefghijklmnop')
+        await self.click('1:reg:join')
+        await self.click('1:reg:accept')
+        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        await self.send('  книга  ')
+        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        await self.send('  печенье  ')
+        self.assertEqual(self.store.participant(10)['wishes'], 'книга')
+        self.assertEqual(self.store.participant(10)['exclusions'], 'печенье')
+        await self.click('1:reg:edit')
+        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        await self.send('новое')
+        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        await self.send('еда')
+        self.assertEqual(self.store.participant(10)['exclusions'], 'еда')
+
+    async def test_old_invitation_and_button(self):
+        self.store.db.execute('UPDATE game SET round_id=2')
+        self.store.db.commit()
+        await self.send('/start join_1_abcdefghijklmnop')
+        await self.click('2:reg:join')
+        self.assertIn('ссылку', self.session.sent[-1].text)
+        await self.click('1:reg:accept')
+        self.assertIn('прошлой игре', self.session.sent[-1].text)
+
+    async def test_admin_draw_confirmation(self):
+        await self.click('1:admin:draw', user_id=1)
+        self.assertIn('минимум 3', self.session.sent[-1].text)
+        for i in range(1, 4):
+            self.store.save_profile(i, f'user{i}', 'книга', 'печенье')
+        await self.click('1:admin:draw', user_id=10)
+        self.assertIsNone(self.store.game()['drawn_at'])
+        await self.click('1:admin:draw', user_id=1)
+        confirmation = len(self.session.sent)
+        await self.click('1:admin:draw:confirm', user_id=1, message_id=confirmation + 100)
+        self.assertIsNone(self.store.game()['drawn_at'])
+        await self.click('1:admin:draw:confirm', user_id=1, message_id=confirmation)
+        self.assertIsNotNone(self.store.game()['drawn_at'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 3)
+        await self.click('1:admin:draw', user_id=1)
+        self.assertIn('уже состоялась', self.session.sent[-1].text)
+
+    async def test_timer_and_delivery_isolation(self):
+        now = datetime(2026, 12, 20, 15, tzinfo=timezone.utc)
+        settings = SimpleNamespace(draw_at=now)
+        lock = asyncio.Lock()
+        for i in range(1, 3):
+            self.store.save_profile(i, f'user{i}', f'wish{i}', '')
+        await process_cycle(self.store, settings, self.bot, lock, now - timedelta(seconds=1))
+        await process_cycle(self.store, settings, self.bot, lock, now)
+        self.assertIsNone(self.store.game()['drawn_at'])
+        self.store.save_profile(3, 'user3', 'wish3', '')
+        class FakeBot:
+            def __init__(self):
+                self.sent = []
+                self.fail = True
+            async def send_message(self, chat_id, text, reply_markup):
+                if chat_id == 1 and self.fail:
+                    raise TelegramNetworkError(method=SendMessage(chat_id=chat_id, text=text), message='offline')
+                self.sent.append((chat_id, text))
+        bot = FakeBot()
+        await process_cycle(self.store, settings, bot, lock, now)
+        self.assertEqual({item[0] for item in bot.sent}, {2, 3})
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 1)
+        bot.fail = False
+        await process_cycle(self.store, settings, bot, lock, now + timedelta(seconds=29))
+        self.assertEqual(len(bot.sent), 2)
+        await process_cycle(self.store, settings, bot, lock, now + timedelta(seconds=30))
+        self.assertEqual({item[0] for item in bot.sent}, {1, 2, 3})
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+
+    async def test_delivery_preserves_order_for_delayed_chat(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        for i in range(1, 4):
+            self.store.save_profile(i, f'user{i}', f'wish{i}', '')
+        self.store.draw(now)
+        edge = self.store.db.execute('SELECT id FROM assignments WHERE santa_id=1').fetchone()[0]
+        self.store.db.execute('INSERT INTO outbox(target_id,kind,assignment_id,not_before) VALUES (?,?,?,?)',
+                              (1, 'draw', edge, now.isoformat()))
+        self.store.db.commit()
+        class FakeBot:
+            def __init__(self):
+                self.fail = True
+                self.sent = []
+            async def send_message(self, chat_id, text, reply_markup):
+                if chat_id == 1 and self.fail:
+                    raise TelegramNetworkError(method=SendMessage(chat_id=chat_id, text=text), message='offline')
+                self.sent.append((chat_id, text))
+        bot = FakeBot()
+        lock = asyncio.Lock()
+        settings = SimpleNamespace(draw_at=None)
+        await process_cycle(self.store, settings, bot, lock, now)
+        self.assertCountEqual([x[0] for x in bot.sent], [2, 3])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox WHERE target_id=1').fetchone()[0], 2)
+        bot.fail = False
+        await process_cycle(self.store, settings, bot, lock, now + timedelta(seconds=30))
+        self.assertEqual([x[0] for x in bot.sent[2:]], [1, 1])
+        for user, text in bot.sent:
+            recipient = self.store.db.execute('''SELECT p.username FROM assignments a
+                JOIN participants p ON p.user_id=a.recipient_id WHERE a.santa_id=?''', (user,)).fetchone()[0]
+            self.assertIn('@' + recipient, text)
+            self.assertEqual(text.count('@'), 1)
+
+    async def test_anonymous_conversation_and_stale_edge(self):
+        now = datetime.now(timezone.utc)
+        for i in range(1, 4):
+            self.store.save_profile(i, f'user{i}', 'книга', '')
+        self.store.draw(now)
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        recipient = edge['recipient_id']
+        edge_id = edge['id']
+        await self.click(f'1:chat:recipient:{edge_id:x}', user_id=1)
+        origin = MessageOriginHiddenUser(type='hidden_user', date=now, sender_user_name='Somebody')
+        await self.send('пересланное', user_id=1, forward_origin=origin)
+        await self.send(None, user_id=1, contact=Contact(phone_number='123', first_name='A'))
+        self.assertFalse(any(isinstance(x, SendMessage) and x.chat_id == recipient for x in self.session.sent))
+        await self.send('Встречаемся у входа?', user_id=1)
+        to_recipient = [x for x in self.session.sent if isinstance(x, SendMessage) and x.chat_id == recipient]
+        self.assertEqual(len(to_recipient), 1)
+        self.assertEqual(to_recipient[0].text, '🎅 Сообщение от твоего Санты\n\nВстречаемся у входа?')
+        self.assertNotIn('@', to_recipient[0].text)
+        await self.click(f'1:chat:santa:{edge_id:x}', user_id=recipient)
+        await self.send('Да, после пары', user_id=recipient)
+        sent = [x for x in self.session.sent if isinstance(x, SendMessage) and 'Да, после пары' in x.text]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].chat_id, 1)
+        self.assertEqual(sent[0].text, '🎁 Сообщение от твоего получателя\n\nДа, после пары')
+        await self.click(f'1:chat:recipient:{edge_id:x}', user_id=1)
+        self.store.db.execute('DELETE FROM assignments WHERE id=?', (edge_id,))
+        self.store.db.commit()
+        await self.send('старый адресат', user_id=1)
+        self.assertFalse(any(isinstance(x, SendMessage) and 'старый адресат' in x.text for x in self.session.sent))
+
+    async def test_gift_readiness_reveal_and_receipt(self):
+        now = datetime.now(timezone.utc)
+        for i in range(1, 4):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.draw(now)
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        eid, recipient = edge['id'], edge['recipient_id']
+        async def click_gift(action, revision=None, user=1, message_id=None):
+            suffix = f':{revision:x}' if revision is not None else ''
+            await self.click(f'1:gift:{action}:{eid:x}{suffix}', user_id=user, message_id=message_id)
+        def state():
+            return self.store.db.execute('SELECT * FROM assignments WHERE id=?', (eid,)).fetchone()
+        await click_gift('received', user=recipient)
+        self.assertIsNone(state()['received_at'])
+        await click_gift('confirm', 0)
+        self.assertEqual(state()['revealed'], 0)
+        await click_gift('ready', 0)
+        await click_gift('ready', 0)
+        self.assertEqual(state()['revision'], 1)
+        await click_gift('unready', 1)
+        await click_gift('received', user=recipient)
+        self.assertIsNone(state()['received_at'])
+        await click_gift('ready', 2)
+        await click_gift('reveal', 3)
+        confirmation = len(self.session.sent)
+        await self.click('1:menu', user_id=1)
+        await click_gift('confirm', 3, message_id=confirmation)
+        self.assertEqual(state()['revealed'], 0)
+        await click_gift('reveal', 3)
+        confirmation = len(self.session.sent)
+        await click_gift('confirm', 3, message_id=confirmation)
+        await click_gift('confirm', 3, message_id=confirmation)
+        self.assertEqual(state()['revealed'], 1)
+        await click_gift('unready', 4)
+        await self.click('1:incoming', user_id=recipient)
+        self.assertIn('@user1', self.session.sent[-1].text)
+        await click_gift('ready', 5)
+        await click_gift('received', user=recipient)
+        self.assertIsNotNone(state()['received_at'])
+        revision = state()['revision']
+        await click_gift('received', user=recipient)
+        await click_gift('unready', revision)
+        self.assertEqual(state()['revision'], revision)
+        kinds = [row[0] for row in self.store.db.execute(
+            'SELECT kind FROM outbox WHERE assignment_id=? AND kind != ?', (eid, 'draw'))]
+        self.assertEqual(kinds, ['ready', 'unready', 'ready', 'reveal', 'unready', 'ready'])
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc) + timedelta(seconds=1))
+        reveals = [x for x in self.session.sent if isinstance(x, SendMessage)
+                   and x.chat_id == recipient and x.text == '🎅 Твой Тайный Санта — @user1']
+        self.assertEqual(len(reveals), 1)
+
+    async def test_admin_exclusion_relinks_and_notifies_only_neighbors(self):
+        now = datetime.now(timezone.utc)
+        for i in range(1, 5):
+            self.store.save_profile(i, f'user{i}', f'wish{i}', '')
+        self.store.db.execute('UPDATE game SET drawn_at=?', (now.isoformat(),))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                  [(1, 2), (2, 3), (3, 4), (4, 1)])
+        self.store.db.commit()
+        old = self.store.db.execute('SELECT id FROM assignments WHERE santa_id=1').fetchone()[0]
+        await self.click(f'1:chat:recipient:{old:x}', user_id=1)
+        await self.click('1:admin:ban', user_id=1)
+        await self.send('@USER2', user_id=1)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        confirmation = len(self.session.sent)
+        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirmation)
+        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirmation)
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        self.assertEqual(edge['recipient_id'], 3)
+        self.assertNotEqual(edge['id'], old)
+        self.assertEqual(self.store.count(), 3)
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc) + timedelta(seconds=1))
+        sent = [x for x in self.session.sent[before:] if isinstance(x, SendMessage)]
+        self.assertCountEqual([x.chat_id for x in sent], [1, 2, 3])
+        to_santa = next(x for x in sent if x.chat_id == 1)
+        to_recipient = next(x for x in sent if x.chat_id == 3)
+        self.assertIn('@user3', to_santa.text)
+        self.assertIn('новый Тайный Санта', to_recipient.text)
+        self.assertNotIn('@user1', to_recipient.text)
+
+    async def test_moderator_grant_and_revoke(self):
+        await self.click('1:admin:mods:add', user_id=2)
+        await self.send('3', user_id=2)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM moderators').fetchone()[0], 0)
+        await self.click('1:admin:mods:add', user_id=1)
+        await self.send('١٢', user_id=1)
+        await self.send('4503599627370496', user_id=1)
+        await self.send('1', user_id=1)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM moderators').fetchone()[0], 0)
+        await self.send('2', user_id=1)
+        await self.click('1:admin:mods:add', user_id=1)
+        await self.send('2', user_id=1)
+        await self.click('1:admin:mods:add', user_id=1)
+        await self.send('3', user_id=1)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM moderators').fetchone()[0], 2)
+        await self.click('1:admin:mods:revoke:2', user_id=1)
+        confirmation = len(self.session.sent)
+        await self.click('1:admin:mods:confirm', user_id=1, message_id=confirmation + 100)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM moderators').fetchone()[0], 2)
+        await self.click('1:admin:mods:confirm', user_id=1, message_id=confirmation)
+        await self.click('1:admin:mods:confirm', user_id=1, message_id=confirmation)
+        self.assertEqual([x[0] for x in self.store.db.execute('SELECT user_id FROM moderators')], [3])
+
+    async def test_support_complaint_moderation_dialog_and_revocation(self):
+        now = datetime.now(timezone.utc)
+        for i in (10, 11, 12):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.db.execute('UPDATE game SET drawn_at=?', (now.isoformat(),))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                  [(10, 11), (11, 12), (12, 10)])
+        self.store.db.executemany('INSERT INTO moderators(user_id) VALUES (?)', [(2,), (3,)])
+        self.store.db.commit()
+        await self.click('1:support:complaint:recipient', user_id=10)
+        before = len(self.session.sent)
+        await self.send('Пишет напрямую', user_id=10)
+        outputs = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertEqual([(m.chat_id, m.text) for m in outputs], [(10, 'Жалоба сохранена')])
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        self.assertEqual(ticket['subject_id'], 11)
+        token, tid = ticket['subject_token'], ticket['id']
+        await self.click(f'1:tk:v:{token}', user_id=11)
+        await self.click(f'1:mod:view:{tid}', user_id=2)
+        self.assertIn('Пишет напрямую', self.session.sent[-1].text)
+        self.assertNotIn('@user11', self.session.sent[-1].text)
+        for moderator, text in [(2, 'Уточни, пожалуйста, что произошло'), (3, 'Второй ответ')]:
+            await self.click(f'1:mod:reply:{tid}', user_id=moderator)
+            await self.send(text, user_id=moderator)
+            self.assertIn('поставлен на доставку', self.session.sent[-1].text)
+        await self.click(f'1:tk:r:{token}', user_id=99)
+        await self.send('посторонний', user_id=99)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ticket_messages').fetchone()[0], 2)
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc) + timedelta(seconds=1))
+        pushed = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertEqual([m.chat_id for m in pushed], [11, 11])
+        self.assertTrue(all('Пишет напрямую' not in m.text and 'user10' not in m.text for m in pushed))
+        await self.click(f'1:tk:v:{token}', user_id=11)
+        self.assertNotIn('Пишет напрямую', self.session.sent[-1].text)
+        await self.click(f'1:tk:r:{token}', user_id=11)
+        await self.send('Мой ответ', user_id=11)
+        await self.click(f'1:mod:h:{tid}:0', user_id=3)
+        self.assertIn('Мой ответ', self.session.sent[-1].text)
+        await self.click(f'1:mod:reply:{tid}', user_id=2)
+        await self.click(f'1:mod:close:{tid}', user_id=3)
+        await self.send('после закрытия', user_id=2)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ticket_messages').fetchone()[0], 3)
+        await self.click(f'1:mod:open:{tid}', user_id=1)
+        await self.click(f'1:mod:reply:{tid}', user_id=2)
+        self.store.db.execute('DELETE FROM moderators WHERE user_id=2')
+        self.store.db.commit()
+        await self.send('после отзыва', user_id=2)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ticket_messages').fetchone()[0], 3)
+        await self.click(f'1:admin:ban:t:{tid}', user_id=1)
+        self.assertIn(f'тикета №{tid}', self.session.sent[-1].text)
+        self.assertNotIn('@user11', self.session.sent[-1].text)
+        self.assertNotIn('11', self.session.sent[-1].text)
+
+    async def test_unregistered_support_request_and_changed_complaint(self):
+        await self.send('/support', user_id=90, username=None)
+        await self.click('1:support:request', user_id=90, username=None)
+        await self.send('Нужна помощь', user_id=90, username=None)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        self.assertEqual(ticket['subject_id'], 90)
+        await self.click(f"1:tk:v:{ticket['subject_token']}", user_id=90)
+        self.assertIn('Нужна помощь', self.session.sent[-1].text)
+        for i in (10, 11, 12):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.db.execute('UPDATE game SET drawn_at=?', (datetime.now(timezone.utc).isoformat(),))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                  [(10, 11), (11, 12), (12, 10)])
+        self.store.db.commit()
+        await self.click('1:support:complaint:recipient', user_id=10)
+        self.store.db.execute('DELETE FROM assignments WHERE santa_id=10')
+        self.store.db.commit()
+        await self.send('старая связь', user_id=10)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 1)
+
+    async def test_finish_results_and_support_after_game(self):
+        await self.click('1:admin:finish', user_id=1)
+        self.assertIn('Сначала', self.session.sent[-1].text)
+        for i in (1, 2, 3):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.db.execute('UPDATE game SET drawn_at=?', (datetime.now(timezone.utc).isoformat(),))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                  [(1, 2), (2, 3), (3, 1)])
+        self.store.db.commit()
+        a = self.store.db.execute('SELECT id FROM assignments WHERE santa_id=1').fetchone()[0]
+        b = self.store.db.execute('SELECT id FROM assignments WHERE santa_id=2').fetchone()[0]
+        c = self.store.db.execute('SELECT id FROM assignments WHERE santa_id=3').fetchone()[0]
+        await self.click(f'1:gift:ready:{a:x}:0', user_id=1)
+        await self.click(f'1:gift:received:{a:x}', user_id=2)
+        await self.click(f'1:gift:ready:{b:x}:0', user_id=2)
+        await self.click(f'1:chat:recipient:{c:x}', user_id=3)
+        await self.click('1:support:request', user_id=90)
+        await self.send('Вопрос', user_id=90)
+        tid = self.store.db.execute('SELECT id FROM tickets').fetchone()[0]
+        await self.click(f'1:mod:reply:{tid}', user_id=1)
+        await self.send('Ответ', user_id=1)
+        await self.click('1:admin:finish', user_id=1)
+        cancelled = len(self.session.sent)
+        await self.click('1:menu', user_id=1)
+        await self.click('1:admin:finish:confirm', user_id=1, message_id=cancelled)
+        self.assertIsNone(self.store.game()['ended_at'])
+        await self.click('1:admin:finish', user_id=1)
+        confirm = len(self.session.sent)
+        await self.click('1:admin:finish:confirm', user_id=1, message_id=confirm)
+        self.assertIn('1 из 3', self.session.sent[-1].text)
+        self.assertNotIn('@user1', self.session.sent[-1].text)
+        self.assertIn('@user2', self.session.sent[-1].text)
+        self.assertIn('@user3', self.session.sent[-1].text)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='ticket_staff'").fetchone()[0], 1)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='ready'").fetchone()[0], 0)
+        await self.send('уже поздно', user_id=3)
+        self.assertFalse(any(isinstance(m, SendMessage) and 'уже поздно' in m.text for m in self.session.sent))
+        await self.click(f'1:gift:ready:{c:x}:0', user_id=3)
+        self.assertEqual(self.store.db.execute('SELECT ready FROM assignments WHERE id=?', (c,)).fetchone()[0], 0)
+        await self.click('1:admin:finish', user_id=1)
+        self.assertIn('1 из 3', self.session.sent[-1].text)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc) + timedelta(seconds=1))
+        self.assertTrue(any(isinstance(m, SendMessage) and m.chat_id == 90 and 'Ответ' in m.text for m in self.session.sent))
+
+    async def test_all_gifts_confirmed_results(self):
+        for i in (1, 2, 3):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.db.execute('UPDATE game SET drawn_at=?, ended_at=?', ('2026-01-01', '2026-01-02'))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id,received_at) VALUES (?,?,?)',
+                                  [(1, 2, '2026-01-02'), (2, 3, '2026-01-02'), (3, 1, '2026-01-02')])
+        self.store.db.commit()
+        await self.click('1:admin:finish', user_id=1)
+        self.assertIn('Получение всех подарков подтверждено.', self.session.sent[-1].text)
+
+    async def test_reset_clears_state_forms_and_old_buttons(self):
+        now = datetime.now(timezone.utc)
+        for i in (1, 2, 3):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.draw(now)
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (9)')
+        self.store.db.commit()
+        await self.click('1:support:request', user_id=90)
+        await self.send('Вопрос', user_id=90)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        token, tid = ticket['subject_token'], ticket['id']
+        await self.click(f'1:mod:reply:{tid}', user_id=9)
+        await self.send('Ответ', user_id=9)
+        await self.click(f'1:tk:r:{token}', user_id=90)
+        await self.click('1:admin:reset', user_id=1)
+        old_confirm = len(self.session.sent)
+        await self.click('1:menu', user_id=1)
+        await self.click('1:admin:reset:confirm', user_id=1, message_id=old_confirm)
+        self.assertEqual(self.store.game()['round_id'], 1)
+        await self.click('1:admin:reset', user_id=1)
+        confirm = len(self.session.sent)
+        await self.click('1:admin:reset:confirm', user_id=1, message_id=confirm)
+        self.assertEqual(self.store.game()['round_id'], 2)
+        for table in ('outbox', 'ticket_messages', 'tickets', 'assignments', 'participants'):
+            self.assertEqual(self.store.db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 0)
+        self.assertEqual(self.store.db.execute('SELECT user_id FROM moderators').fetchone()[0], 9)
+        await self.send('старый черновик', user_id=90)
+        await self.click(f'1:tk:r:{token}', user_id=90)
+        self.assertIn('прошлой игре', self.session.sent[-1].text)
+        await self.click('1:admin:reset:confirm', user_id=1, message_id=confirm)
+        self.assertEqual(self.store.game()['round_id'], 2)
+        await self.send('/start join_1_abcdefghijklmnop', user_id=10)
+        await self.click('2:reg:join', user_id=10)
+        self.assertIn('ссылку', self.session.sent[-1].text)
+        await self.send('/mod', user_id=9)
+        self.assertIn('Тикетов нет', self.session.sent[-1].text)
+
+    async def test_reset_retires_automatic_draw_time(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        self.assertTrue(self.store.reset(1, now))
+        for i in range(1, 4):
+            self.store.save_profile(i, f'user{i}', '', '')
+        await process_cycle(self.store, SimpleNamespace(draw_at=now), self.bot, asyncio.Lock(), now + timedelta(seconds=5))
+        self.assertIsNone(self.store.game()['drawn_at'])
+        await process_cycle(self.store, SimpleNamespace(draw_at=now + timedelta(seconds=1)), self.bot,
+                            asyncio.Lock(), now + timedelta(seconds=5))
+        self.assertIsNotNone(self.store.game()['drawn_at'])
+
+    async def test_exclusion_chain_with_old_chat_and_ticket(self):
+        now = datetime.now(timezone.utc)
+        for i in (10, 11, 12, 13):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.db.execute('UPDATE game SET drawn_at=?', (now.isoformat(),))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                  [(10, 11), (11, 12), (12, 13), (13, 10)])
+        self.store.db.commit()
+        old = self.store.db.execute('SELECT id FROM assignments WHERE santa_id=10').fetchone()[0]
+        await self.click(f'1:chat:recipient:{old:x}', user_id=10)
+        await self.click('1:admin:ban', user_id=1)
+        await self.send('11', user_id=1)
+        await self.click('1:admin:ban:reason:unavailable', user_id=1)
+        confirm = len(self.session.sent)
+        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirm)
+        await self.send('только старому адресату', user_id=10)
+        self.assertFalse(any(isinstance(m, SendMessage) and 'только старому адресату' in m.text for m in self.session.sent))
+        await self.click(f'1:gift:ready:{old:x}:0', user_id=10)
+        self.assertEqual(self.store.count(), 3)
+        await self.send('/stats', user_id=11)
+        self.assertEqual(self.session.sent[-1].text, 'Участников в игре: 3')
+        await self.send('/support', user_id=11)
+        self.assertIn('Выбери тип', self.session.sent[-1].text)
+        await self.click('1:support:complaint:other', user_id=13)
+        await self.send('@USER12', user_id=13)
+        await self.send('Нарушение', user_id=13)
+        tid = self.store.db.execute('SELECT id FROM tickets').fetchone()[0]
+        await self.click(f'1:admin:ban:t:{tid}', user_id=1)
+        self.assertNotIn('@user12', self.session.sent[-1].text)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        confirm = len(self.session.sent)
+        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirm)
+        edges = {(r['santa_id'], r['recipient_id']) for r in self.store.db.execute('SELECT * FROM assignments')}
+        self.assertEqual(edges, {(10, 13), (13, 10)})
+        await self.click('1:admin:ban', user_id=1)
+        await self.send('13', user_id=1)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        confirm = len(self.session.sent)
+        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirm)
+        self.assertEqual(self.store.count(), 1)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM assignments').fetchone()[0], 0)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 1)
+
+    async def test_complaint_lookup_rules_and_other_party(self):
+        for uid, name in [(10, 'same'), (11, 'same'), (12, 'other')]:
+            self.store.save_profile(uid, name, '', '')
+        await self.click('1:support:complaint:other', user_id=10)
+        for bad in ('@missing', '@same'):
+            await self.send(bad, user_id=10)
+            self.assertIn('Проверь ник', self.session.sent[-1].text)
+        await self.send('@OtHeR', user_id=10)
+        await self.send('текст жалобы', user_id=10)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        self.assertEqual(ticket['subject_id'], 12)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ticket_messages').fetchone()[0], 0)
+
+    async def test_reveal_after_receipt(self):
+        for i in (1, 2, 3):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.draw(datetime.now(timezone.utc))
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        eid, recipient = edge['id'], edge['recipient_id']
+        await self.click(f'1:gift:ready:{eid:x}:0', user_id=1)
+        await self.click(f'1:gift:received:{eid:x}', user_id=recipient)
+        await self.click(f'1:gift:reveal:{eid:x}:2', user_id=1)
+        confirm = len(self.session.sent)
+        await self.click(f'1:gift:confirm:{eid:x}:2', user_id=1, message_id=confirm)
+        self.assertEqual(self.store.db.execute('SELECT revealed FROM assignments WHERE id=?', (eid,)).fetchone()[0], 1)
+
+    async def test_permanent_delivery_error_drops_only_one_chat(self):
+        now = datetime.now(timezone.utc)
+        for i in (1, 2, 3):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.draw(now)
+        class FakeBot:
+            def __init__(self):
+                self.sent = []
+            async def send_message(self, chat_id, text, reply_markup):
+                if chat_id == 1:
+                    raise TelegramForbiddenError(method=SendMessage(chat_id=chat_id, text=text), message='forbidden')
+                self.sent.append(chat_id)
+        bot = FakeBot()
+        with self.assertLogs(level='WARNING') as logs:
+            await process_cycle(self.store, SimpleNamespace(draw_at=None), bot, asyncio.Lock(), now)
+        self.assertCountEqual(bot.sent, [2, 3])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        self.assertIn('TelegramForbiddenError', logs.output[0])
+
+    async def test_late_registration_callbacks_and_large_chat_id(self):
+        await self.send('/start join_1_abcdefghijklmnop')
+        await self.click('1:reg:join')
+        self.store.db.execute("UPDATE game SET drawn_at='2026-01-01'")
+        self.store.db.commit()
+        await self.click('1:reg:accept')
+        self.assertIn('закрыты', self.session.sent[-1].text)
+        await self.click('1:reg:skip:wishes')
+        self.assertIn('закрыты', self.session.sent[-1].text)
+        await self.click('1:chat:recipient:ffffffffffffffff')
+
+    async def test_complaint_about_santa_visibility_and_reply(self):
+        now = datetime.now(timezone.utc)
+        for i in (10, 11, 12):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.db.execute('UPDATE game SET drawn_at=?', (now.isoformat(),))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                  [(10, 11), (11, 12), (12, 10)])
+        self.store.db.commit()
+        await self.click('1:support:complaint:santa', user_id=10)
+        await self.send('жалоба без имени', user_id=10)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        self.assertEqual(ticket['subject_id'], 12)
+        token, tid = ticket['subject_token'], ticket['id']
+        await self.click('1:tk:list:0', user_id=12)
+        self.assertEqual(self.session.sent[-1].text, 'Диалогов нет')
+        await self.click(f'1:mod:reply:{tid}', user_id=1)
+        await self.send('Ответ', user_id=1)
+        await self.click('1:tk:list:0', user_id=12)
+        self.assertEqual(self.session.sent[-1].text, 'Сообщения модерации')
+        await self.click(f'1:tk:v:{token}', user_id=12)
+        self.assertNotIn('жалоба без имени', self.session.sent[-1].text)
+        await self.click(f'1:tk:r:{token}', user_id=10)
+        await self.send('заявитель не участник диалога', user_id=10)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ticket_messages').fetchone()[0], 1)
+
+    async def test_persistent_draw_delivery_and_retired_time(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'game.sqlite3')
+            store = GameStore(path)
+            for i in (1, 2, 3):
+                store.save_profile(i, f'user{i}', '', '')
+            self.assertEqual(store.draw(now), 'ok')
+            store.close()
+            store = GameStore(path)
+            try:
+                await process_cycle(store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now)
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM assignments').fetchone()[0], 3)
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+                self.assertTrue(store.reset(1, now))
+            finally:
+                store.close()
+            store = GameStore(path)
+            try:
+                for i in (1, 2, 3):
+                    store.save_profile(i, f'user{i}', '', '')
+                await process_cycle(store, SimpleNamespace(draw_at=now), self.bot,
+                                    asyncio.Lock(), now + timedelta(seconds=5))
+                self.assertIsNone(store.game()['drawn_at'])
+                self.assertEqual(store.draw(now + timedelta(seconds=5)), 'ok')
+            finally:
+                store.close()
+
+    async def test_retry_after_does_not_block_other_chats(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        for i in (1, 2, 3):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.draw(now)
+        class FakeBot:
+            def __init__(self):
+                self.fail = True
+                self.sent = []
+            async def send_message(self, chat_id, text, reply_markup):
+                if chat_id == 1 and self.fail:
+                    raise TelegramRetryAfter(method=SendMessage(chat_id=chat_id, text=text), message='flood', retry_after=12)
+                self.sent.append(chat_id)
+        bot = FakeBot()
+        lock = asyncio.Lock()
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), bot, lock, now)
+        self.assertCountEqual(bot.sent, [2, 3])
+        bot.fail = False
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), bot, lock, now + timedelta(seconds=11))
+        self.assertCountEqual(bot.sent, [2, 3])
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), bot, lock, now + timedelta(seconds=12))
+        self.assertCountEqual(bot.sent, [1, 2, 3])
+
+    async def test_results_pagination_and_empty(self):
+        self.store.db.execute("UPDATE game SET drawn_at='2026-01-01', ended_at='2026-01-02'")
+        self.store.db.commit()
+        await self.click('1:admin:results:0', user_id=1)
+        self.assertIn('Нет назначений для итогов', self.session.sent[-1].text)
+        self.store.db.execute('UPDATE game SET drawn_at=NULL, ended_at=NULL')
+        self.store.db.commit()
+        for i in range(1, 33):
+            self.store.save_profile(i, f'user{i:02}', '', '')
+        self.store.draw(datetime.now(timezone.utc))
+        self.store.finish(1, datetime.now(timezone.utc))
+        await self.click('1:admin:results:0', user_id=1)
+        self.assertEqual(self.session.sent[-1].text.count('@'), 30)
+        await self.click('1:admin:results:1', user_id=1)
+        self.assertEqual(self.session.sent[-1].text.count('@'), 2)
+        before = len(self.session.sent)
+        await self.click('1:admin:results:0', user_id=2)
+        self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+
+    async def test_support_text_limits_and_forwarded_messages(self):
+        await self.click('1:support:request', user_id=90)
+        origin = MessageOriginHiddenUser(type='hidden_user', date=datetime.now(timezone.utc), sender_user_name='X')
+        await self.send('пересланное', user_id=90, forward_origin=origin)
+        await self.send(' ', user_id=90)
+        await self.send('x' * 1001, user_id=90)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 0)
+        await self.send('x' * 1000, user_id=90)
+        self.assertEqual(self.store.db.execute('SELECT length(reason) FROM tickets').fetchone()[0], 1000)
+
+    async def test_ready_unready_delivery_order_after_retry(self):
+        now = datetime.now(timezone.utc)
+        for i in (1, 2, 3):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.draw(now)
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        self.store.db.execute('DELETE FROM outbox')
+        self.store.db.commit()
+        self.assertTrue(self.store.gift_action('ready', edge['id'], 1, 0, now))
+        self.assertTrue(self.store.gift_action('unready', edge['id'], 1, 1, now))
+        recipient = edge['recipient_id']
+        class FakeBot:
+            def __init__(self):
+                self.fail = True
+                self.texts = []
+            async def send_message(self, chat_id, text, reply_markup):
+                if self.fail:
+                    raise TelegramNetworkError(method=SendMessage(chat_id=chat_id, text=text), message='offline')
+                self.texts.append((chat_id, text))
+        bot = FakeBot()
+        lock = asyncio.Lock()
+        settings = SimpleNamespace(draw_at=None)
+        await process_cycle(self.store, settings, bot, lock, now)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 2)
+        bot.fail = False
+        await process_cycle(self.store, settings, bot, lock, now + timedelta(seconds=30))
+        self.assertEqual([x[0] for x in bot.texts], [recipient, recipient])
+        self.assertIn('подготовил', bot.texts[0][1])
+        self.assertIn('отменил', bot.texts[1][1])
+
+    async def test_new_invitation_after_reset(self):
+        await self.click('1:admin:reset', user_id=1)
+        confirm = len(self.session.sent)
+        await self.click('1:admin:reset:confirm', user_id=1, message_id=confirm)
+        self.assertIn('join_2_abcdefghijklmnop', self.session.sent[-1].text)
+        await self.send('/start join_2_abcdefghijklmnop', user_id=10)
+        await self.click('2:reg:join', user_id=10)
+        await self.click('2:reg:accept', user_id=10)
+        await self.send('книга', user_id=10)
+        await self.send('печенье', user_id=10)
+        self.assertEqual(self.store.count(), 1)
+
+    async def test_group_updates_are_ignored(self):
+        user = User(id=1, is_bot=False, first_name='A', username='alice')
+        message = Message(message_id=1, date=datetime.now(timezone.utc),
+                          chat=Chat(id=-100, type='supergroup', title='group'),
+                          from_user=user, text='/admin')
+        before = len(self.session.sent)
+        await self.dp.feed_update(self.bot, Update(update_id=999, message=message))
+        self.assertEqual(len(self.session.sent), before)
+
+    async def test_complaint_subject_closed_form_and_reopen(self):
+        await self.click('1:support:request', user_id=90)
+        await self.send('помощь', user_id=90)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        tid, token = ticket['id'], ticket['subject_token']
+        await self.click(f'1:tk:r:{token}', user_id=90)
+        await self.click(f'1:mod:close:{tid}', user_id=1)
+        await self.send('после закрытия', user_id=90)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ticket_messages').fetchone()[0], 0)
+        await self.click(f'1:mod:open:{tid}', user_id=1)
+        await self.click(f'1:tk:r:{token}', user_id=90)
+        await self.send('после открытия', user_id=90)
+        self.assertEqual(self.store.db.execute('SELECT body FROM ticket_messages').fetchone()[0], 'после открытия')
+
+    async def test_excluded_player_support_and_ticket_after_finish(self):
+        now = datetime.now(timezone.utc)
+        for i in (1, 2, 3):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.draw(now)
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (9)')
+        self.store.db.commit()
+        self.assertTrue(self.store.exclude(2, 'rules', 1, now))
+        await self.send('/support', user_id=2)
+        await self.click('1:support:request', user_id=2)
+        await self.send('Мне нужна помощь', user_id=2)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        await self.click(f"1:mod:reply:{ticket['id']}", user_id=9)
+        await self.send('Ответ после игры', user_id=9)
+        await self.click('1:admin:finish', user_id=1)
+        confirmation = len(self.session.sent)
+        await self.click('1:admin:finish:confirm', user_id=1, message_id=confirmation)
+        await self.send('/mod', user_id=9)
+        await self.click(f"1:mod:view:{ticket['id']}", user_id=9)
+        self.assertIn('Мне нужна помощь', self.session.sent[-1].text)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc) + timedelta(seconds=1))
+        self.assertTrue(any(isinstance(m, SendMessage) and m.chat_id == 2 and 'Ответ после игры' in m.text for m in self.session.sent))
+        await self.click(f"1:tk:r:{ticket['subject_token']}", user_id=2)
+        await self.send('Спасибо', user_id=2)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM ticket_messages WHERE side='subject'").fetchone()[0], 1)
+        await self.click('1:support:complaint:other', user_id=3)
+        await self.send('@user2', user_id=3)
+        await self.send('Жалоба после игры', user_id=3)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 2)
+        await self.click('1:admin:ban', user_id=1)
+        self.assertIn('только во время', self.session.sent[-1].text)
+        await self.click('1:admin:ban', user_id=9)
+        self.assertEqual(self.store.count(), 2)
+
+    async def test_chat_retry_and_text_limit(self):
+        now = datetime.now(timezone.utc)
+        for i in (1, 2, 3):
+            self.store.save_profile(i, f'user{i}', '', '')
+        self.store.draw(now)
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        await self.click(f"1:chat:recipient:{edge['id']:x}", user_id=1)
+        await self.send('x' * 1501, user_id=1)
+        self.assertIn('до 1500', self.session.sent[-1].text)
+        self.session.fail_target = edge['recipient_id']
+        await self.send('x' * 1500, user_id=1)
+        self.assertIn('Не удалось отправить', self.session.sent[-1].text)
+        self.session.fail_target = None
+        await self.send('x' * 1500, user_id=1)
+        self.assertEqual(self.session.sent[-1].text, 'Сообщение отправлено')
+
+    async def test_reset_confirmation_in_each_phase(self):
+        now = datetime.now(timezone.utc)
+        for phase in ('registration', 'exchange', 'ended'):
+            round_id = self.store.game()['round_id']
+            for i in (1, 2, 3):
+                self.store.save_profile(i, f'user{i}', '', '')
+            if phase != 'registration':
+                self.assertEqual(self.store.draw(now), 'ok')
+            if phase == 'ended':
+                self.assertTrue(self.store.finish(round_id, now))
+            await self.click(f'{round_id:x}:admin:reset', user_id=1)
+            confirm = len(self.session.sent)
+            await self.click(f'{round_id:x}:admin:reset:confirm', user_id=1, message_id=confirm)
+            self.assertEqual(self.store.game()['round_id'], round_id + 1)
+            await self.send('/stats', user_id=90)
+            self.assertEqual(self.session.sent[-1].text, 'Участников в игре: 0')

@@ -1,0 +1,16 @@
+services:
+  bot:
+    build: .
+    init: true
+    restart: unless-stopped
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN}
+      ADMIN_ID: ${ADMIN_ID:?set ADMIN_ID}
+      INVITE_CODE: ${INVITE_CODE:?set INVITE_CODE}
+      DRAW_AT: ${DRAW_AT:-}
+      DB_PATH: /var/lib/bitsanta/data/bitsanta.sqlite3
+    volumes:
+      - bitsanta-data:/var/lib/bitsanta
+
+volumes:
+  bitsanta-data:

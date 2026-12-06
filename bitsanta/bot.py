@@ -1,0 +1,970 @@
+"""Private-chat interface for bitSanta."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+import logging
+import hmac
+
+from aiogram import F, Router
+from aiogram.exceptions import (TelegramAPIError, TelegramNetworkError,
+                                TelegramRetryAfter, TelegramServerError)
+from aiogram.filters import Command, CommandStart
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+
+GIFT_BUDGET = ('Минимальный бюджет подарка — 500 ₽. Верхнего лимита нет, но не стоит дарить '
+               'слишком дорогой подарок или рассчитывать получить подарок намного дороже минимальной суммы. '
+               'Главное — сделать человеку приятно и подарить новогоднее настроение!')
+GUIDANCE = 'Пожелания — ориентир, а не требование купить конкретную вещь.'
+
+
+def recipient_card(store, assignment_id, santa_id, controls=True):
+    row = store.db.execute('''SELECT a.*, p.username, p.wishes, p.exclusions,
+        p.blocked_at AS recipient_blocked, s.blocked_at AS santa_blocked
+        FROM assignments a JOIN participants p ON p.user_id=a.recipient_id
+        JOIN participants s ON s.user_id=a.santa_id
+        WHERE a.id=? AND a.santa_id=?''', (assignment_id, santa_id)).fetchone()
+    if row is None:
+        return None
+    active = row['recipient_blocked'] is None and row['santa_blocked'] is None
+    if not active:
+        return ('Подарок получен', None) if row['received_at'] else None
+    text = (f"🎯 Твой получатель: @{row['username']}\n"
+            f"Пожелания: {row['wishes'] or 'Не указано'}\n"
+            f"Стоп-лист: {row['exclusions'] or 'Не указано'}")
+    if row['received_at']:
+        text += '\n\nПодарок получен'
+    if store.game()['ended_at']:
+        return text + '\n\nИгра завершена', None
+    prefix = f"{store.game()['round_id']:x}:"
+    text += '\n\nНе пиши напрямую — используй кнопку ниже'
+    buttons = [[InlineKeyboardButton(text='✉️ Написать получателю',
+                                    callback_data=f"{prefix}chat:recipient:{row['id']:x}")]]
+    if controls:
+        if not row['received_at']:
+            action = 'unready' if row['ready'] else 'ready'
+            label = '↩️ Отменить готовность' if row['ready'] else '🎁 Подарок готов'
+            buttons.append([InlineKeyboardButton(text=label,
+                callback_data=f"{prefix}gift:{action}:{row['id']:x}:{row['revision']:x}")])
+        if row['ready'] and not row['revealed']:
+            buttons.append([InlineKeyboardButton(text='🎭 Раскрыть, кто я',
+                callback_data=f"{prefix}gift:reveal:{row['id']:x}:{row['revision']:x}")])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def incoming_card(store, assignment_id, recipient_id, event=None):
+    row = store.db.execute('''SELECT a.*, s.username, s.blocked_at AS santa_blocked,
+        r.blocked_at AS recipient_blocked FROM assignments a
+        JOIN participants s ON s.user_id=a.santa_id
+        JOIN participants r ON r.user_id=a.recipient_id
+        WHERE a.id=? AND a.recipient_id=?''', (assignment_id, recipient_id)).fetchone()
+    if row is None:
+        return None
+    active = row['santa_blocked'] is None and row['recipient_blocked'] is None
+    if not active:
+        return ('Подарок получен', None) if row['received_at'] and event is None else None
+    if event == 'ready':
+        text = '🎁 Твой Санта подготовил подарок! Договоритесь о передаче через бота.'
+    elif event == 'unready':
+        text = '↩️ Твой Санта отменил отметку о готовности подарка.'
+    elif event == 'reveal':
+        text = f"🎅 Твой Тайный Санта — @{row['username']}"
+    elif row['received_at']:
+        text = 'Подарок получен'
+    elif row['ready']:
+        text = '🎁 Твой Санта подготовил подарок! Договоритесь о передаче через бота.'
+    else:
+        text = 'Твой Санта ещё не отметил готовность подарка.'
+    if row['revealed'] and event is None:
+        text += f"\n🎅 Твой Тайный Санта — @{row['username']}"
+    if store.game()['ended_at']:
+        return text + '\n\nИгра завершена', None
+    prefix = f"{store.game()['round_id']:x}:"
+    buttons = [[InlineKeyboardButton(text='💬 Написать моему Санте',
+                                    callback_data=f"{prefix}chat:santa:{row['id']:x}")]]
+    if row['ready'] and not row['received_at']:
+        buttons.append([InlineKeyboardButton(text='✅ Подарок получен',
+                                             callback_data=f"{prefix}gift:received:{row['id']:x}")])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def chat_target(store, edge_id, role, user_id):
+    game = store.game()
+    if not game['drawn_at'] or game['ended_at']:
+        return None
+    row = store.db.execute('''SELECT a.santa_id, a.recipient_id FROM assignments a
+        JOIN participants s ON s.user_id=a.santa_id
+        JOIN participants r ON r.user_id=a.recipient_id
+        WHERE a.id=? AND s.blocked_at IS NULL AND r.blocked_at IS NULL''', (edge_id,)).fetchone()
+    if row is None:
+        return None
+    if role == 'recipient' and row['santa_id'] == user_id:
+        return row['recipient_id']
+    if role == 'santa' and row['recipient_id'] == user_id:
+        return row['santa_id']
+    return None
+
+
+def exclusion_card(store, row):
+    kind, target, edge = row['kind'], row['target_id'], row['assignment_id']
+    if kind == 'player_blocked':
+        return 'Ты больше не участвуешь в игре. Если есть вопросы, напиши в поддержку.', None
+    text = 'Твой получатель вышел из игры.' if kind == 'recipient_left' else 'Твой Тайный Санта вышел из игры.'
+    if edge and not store.game()['ended_at']:
+        if kind == 'recipient_left':
+            card = recipient_card(store, edge, target)
+            if card and chat_target(store, edge, 'recipient', target):
+                return text + '\n\n' + card[0], card[1]
+        elif chat_target(store, edge, 'santa', target):
+            prefix = f"{store.game()['round_id']:x}:"
+            buttons = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text='💬 Написать моему Санте', callback_data=f'{prefix}chat:santa:{edge:x}')]])
+            return text + '\n\nУ тебя новый Тайный Санта', buttons
+    return text, None
+
+
+async def process_cycle(store, settings, bot, lock, now):
+    """Run one automatic-draw check and drain currently deliverable events."""
+    now = now.astimezone(timezone.utc)
+    draw_at = getattr(settings, 'draw_at', None)
+    async with lock:
+        game = store.game()
+        retired = game['retired_draw_at']
+        if (draw_at is not None and now >= draw_at.astimezone(timezone.utc)
+                and (retired is None or datetime.fromisoformat(retired) != draw_at)):
+            store.draw(now)
+    while True:
+        async with lock:
+            row = store.db.execute('''SELECT o.* FROM outbox o
+                WHERE o.not_before <= ? AND o.kind IN ('draw','ready','unready','reveal',
+                    'player_blocked','recipient_left','santa_left','ticket_staff')
+                AND NOT EXISTS (SELECT 1 FROM outbox prev
+                    WHERE prev.target_id=o.target_id AND prev.id<o.id)
+                ORDER BY o.id LIMIT 1''', (now.isoformat(),)).fetchone()
+            if row is None:
+                return
+            if row['kind'] == 'draw':
+                card = recipient_card(store, row['assignment_id'], row['target_id'], controls=False)
+            elif row['kind'] in ('ready', 'unready', 'reveal'):
+                card = incoming_card(store, row['assignment_id'], row['target_id'], event=row['kind'])
+            elif row['kind'] == 'ticket_staff':
+                msg = store.db.execute('''SELECT m.body, t.subject_token FROM ticket_messages m
+                    JOIN tickets t ON t.id=m.ticket_id WHERE m.id=? AND t.subject_id=?''',
+                    (row['ticket_message_id'], row['target_id'])).fetchone()
+                if msg:
+                    prefix = f"{store.game()['round_id']:x}:"
+                    buttons = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                        text='Ответить модерации', callback_data=f"{prefix}tk:r:{msg['subject_token']}")]])
+                    card = ('🎫 Сообщение от модерации\n\n' + msg['body'], buttons)
+                else:
+                    card = None
+            else:
+                card = exclusion_card(store, row)
+            try:
+                if card is not None:
+                    await bot.send_message(row['target_id'], card[0], reply_markup=card[1])
+            except TelegramRetryAfter as exc:
+                retry = now + timedelta(seconds=max(1, exc.retry_after))
+                store.db.execute('UPDATE outbox SET not_before=? WHERE id=?', (retry.isoformat(), row['id']))
+            except (TelegramNetworkError, TelegramServerError):
+                retry = now + timedelta(seconds=30)
+                store.db.execute('UPDATE outbox SET not_before=? WHERE id=?', (retry.isoformat(), row['id']))
+            except TelegramAPIError as exc:
+                logging.warning('Delivery failed: %s %s', row['kind'], type(exc).__name__)
+                store.db.execute('DELETE FROM outbox WHERE id=?', (row['id'],))
+            else:
+                store.db.execute('DELETE FROM outbox WHERE id=?', (row['id'],))
+            store.db.commit()
+
+
+async def background_loop(store, settings, bot, lock):
+    while True:
+        await process_cycle(store, settings, bot, lock, datetime.now(timezone.utc))
+        await asyncio.sleep(5)
+
+
+def make_router(store, settings, bot_username, lock=None):
+    lock = lock or asyncio.Lock()
+    router = Router()
+    router.message.filter(F.chat.type == 'private')
+    router.callback_query.filter(F.message.chat.type == 'private')
+    forms = {}
+
+    def keyboard(rows):
+        prefix = f"{store.game()['round_id']:x}:"
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=text, callback_data=prefix + key) for text, key in row]
+            for row in rows])
+
+    def is_staff(user_id):
+        return (user_id == settings.admin_id or
+                store.db.execute('SELECT 1 FROM moderators WHERE user_id=?', (user_id,)).fetchone() is not None)
+
+    async def menu(message, user_id):
+        forms.pop(user_id, None)
+        rows = [[('🎄 Участвовать', 'reg:join')], [('✏️ Изменить пожелания', 'reg:edit')],
+                [('📜 Правила', 'rules')], [('📊 Статистика', 'stats'), ('🆘 Поддержка', 'support')]]
+        rows.append([('💬 Сообщения модерации', 'tk:list:0')])
+        participant = store.participant(user_id)
+        if participant and participant['blocked_at'] is None and store.game()['drawn_at']:
+            rows.insert(0, [('🎯 Мой получатель', 'recipient')])
+            rows.insert(1, [('🎁 Статус моего подарка', 'incoming')])
+            if not store.game()['ended_at']:
+                incoming = store.db.execute('SELECT id FROM assignments WHERE recipient_id=?', (user_id,)).fetchone()
+                if incoming and chat_target(store, incoming['id'], 'santa', user_id):
+                    rows.insert(1, [('💬 Написать моему Санте', f"chat:santa:{incoming['id']:x}")])
+        if is_staff(user_id):
+            rows.append([('🎫 Жалобы и тикеты', 'mod:list:o:0')])
+        if user_id == settings.admin_id:
+            rows.append([('⚙️ Администрирование', 'admin:menu')])
+        draw_at = getattr(settings, 'draw_at', None)
+        timing = f'\nЖеребьёвка: {draw_at.isoformat()}' if draw_at else ''
+        finished = '\nИгра завершена' if store.game()['ended_at'] else ''
+        await message.answer('🎄 bitSanta — Тайный Санта' + timing + finished, reply_markup=keyboard(rows))
+
+    async def field(message, form):
+        label = 'Расскажи о своих пожеланиях.' if form['stage'] == 'wishes' else 'Что не стоит дарить? Например, сладости, печенье или любая еда.'
+        sent = await message.answer(f'{GIFT_BUDGET}\n\n{GUIDANCE}\n\n{label}', reply_markup=keyboard([
+            [('➖ Ничего не указывать', 'reg:skip:' + form['stage'])], [('↩️ В меню', 'menu')]]))
+        form['message_id'] = sent.message_id
+
+    @router.message(CommandStart())
+    async def start(message):
+        user = message.from_user.id
+        forms.pop(user, None)
+        parts = (message.text or '').split(maxsplit=1)
+        if len(parts) == 2:
+            expected = f"join_{store.game()['round_id']:x}_{settings.invite_code}"
+            if hmac.compare_digest(parts[1].encode(), expected.encode()):
+                # Preserve the invitation while opening the menu.
+                await menu(message, user)
+                forms[user] = {'stage': 'invite'}
+                return
+        await menu(message, user)
+
+    @router.message(Command('id'))
+    async def identity(message):
+        await message.answer(str(message.from_user.id))
+
+    @router.message(Command('stats'))
+    async def stats(message):
+        await message.answer(f'Участников в игре: {store.count()}')
+
+    @router.message(Command('support'))
+    async def support_command(message):
+        forms.pop(message.from_user.id, None)
+        await support_screen(message)
+
+    @router.message(Command('mod'))
+    async def mod_command(message):
+        if not is_staff(message.from_user.id):
+            return
+        forms.pop(message.from_user.id, None)
+        await staff_list(message, 'o', 0)
+
+    @router.message(Command('admin'))
+    async def admin(message):
+        if message.from_user.id != settings.admin_id:
+            return
+        forms.pop(message.from_user.id, None)
+        await admin_menu(message)
+
+    async def admin_menu(message):
+        game = store.game()
+        status = 'завершена' if game['ended_at'] else 'обмен подарками' if game['drawn_at'] else 'регистрация'
+        link = f"https://t.me/{bot_username}?start=join_{game['round_id']:x}_{settings.invite_code}"
+        rows = [[('🎲 Запустить жеребьёвку', 'admin:draw')],
+                [('🏁 Завершить игру / Итоги', 'admin:finish')],
+                [('🧹 Сбросить игру', 'admin:reset')]]
+        rows.append([('👥 Модераторы', 'admin:mods:0')])
+        rows.append([('🎫 Жалобы и тикеты', 'mod:list:o:0')])
+        if game['drawn_at'] and not game['ended_at']:
+            rows.append([('🚫 Исключить участника', 'admin:ban')])
+        await message.answer(f'Участников: {store.count()}\nСтатус: {status}\n{link}', reply_markup=keyboard(rows))
+
+    async def results_screen(message, page=0):
+        if not store.game()['ended_at']:
+            await message.answer('Игра ещё не завершена.')
+            return
+        total, received = store.db.execute('SELECT COUNT(*), COUNT(received_at) FROM assignments').fetchone()
+        missing = total - received
+        if page < 0 or (page and page * 30 >= missing):
+            return
+        text = f'Получение подтверждено: {received} из {total}\n\n'
+        if not total:
+            text += 'Нет назначений для итогов'
+        elif not missing:
+            text += 'Получение всех подарков подтверждено.'
+        else:
+            players = store.db.execute('''SELECT p.username FROM assignments a
+                JOIN participants p ON p.user_id=a.santa_id WHERE a.received_at IS NULL
+                ORDER BY lower(p.username), p.user_id LIMIT 30 OFFSET ?''', (page * 30,)).fetchall()
+            text += 'Санты, чьи подарки не подтверждены получателями:\n' + '\n'.join('@' + p['username'] for p in players)
+        nav = []
+        if page:
+            nav.append(('⬅️', f'admin:results:{page-1}'))
+        if (page + 1) * 30 < missing:
+            nav.append(('➡️', f'admin:results:{page+1}'))
+        rows = [nav] if nav else []
+        rows.append([('↩️ В меню', 'menu')])
+        await message.answer(text, reply_markup=keyboard(rows))
+
+    async def moderators_screen(message, page=0):
+        count = store.db.execute('SELECT COUNT(*) FROM moderators').fetchone()[0]
+        if page < 0 or (page and page * 10 >= count):
+            page = 0
+        mods = store.db.execute('SELECT user_id FROM moderators ORDER BY user_id LIMIT 10 OFFSET ?',
+                                (page * 10,)).fetchall()
+        rows = [[(f"➖ Отозвать {row['user_id']}", f"admin:mods:revoke:{row['user_id']:x}")] for row in mods]
+        nav = []
+        if page:
+            nav.append(('⬅️', f'admin:mods:{page - 1}'))
+        if (page + 1) * 10 < count:
+            nav.append(('➡️', f'admin:mods:{page + 1}'))
+        if nav:
+            rows.append(nav)
+        rows.extend([[('➕ Выдать права', 'admin:mods:add')], [('↩️ В меню', 'menu')]])
+        text = 'Модераторы:\n' + ('\n'.join(str(row['user_id']) for row in mods) if mods else 'Нет модераторов')
+        await message.answer(text, reply_markup=keyboard(rows))
+
+    async def support_screen(message):
+        await message.answer('Выбери тип обращения. Не указывай имена, ники и контакты, если нужна анонимность.',
+            reply_markup=keyboard([[('✉️ Обращение', 'support:request')],
+                                   [('🚩 Жалоба на участника', 'support:complaint')],
+                                   [('💬 Сообщения модерации', 'tk:list:0')], [('↩️ В меню', 'menu')]]))
+
+    async def staff_list(message, state, page):
+        if state not in ('o', 'c') or page < 0:
+            return
+        closed = state == 'c'
+        rows = store.db.execute('''SELECT t.*,
+            COALESCE((SELECT MAX(created_at) FROM ticket_messages m WHERE m.ticket_id=t.id),t.created_at) AS recent
+            FROM tickets t WHERE (t.closed_at IS NOT NULL)=?
+            ORDER BY recent DESC, t.id DESC LIMIT 11 OFFSET ?''', (closed, page * 10)).fetchall()
+        buttons = [[('Открытые', 'mod:list:o:0'), ('Закрытые', 'mod:list:c:0')]]
+        for ticket in rows[:10]:
+            label = 'Обращение' if ticket['kind'] == 'request' else 'Жалоба'
+            buttons.append([(f"#{ticket['id']} — {label}", f"mod:view:{ticket['id']}")])
+        nav = []
+        if page:
+            nav.append(('⬅️', f'mod:list:{state}:{page-1}'))
+        if len(rows) > 10:
+            nav.append(('➡️', f'mod:list:{state}:{page+1}'))
+        if nav:
+            buttons.append(nav)
+        buttons.append([('↩️ В меню', 'menu')])
+        await message.answer('Тикеты' if rows else 'Тикетов нет', reply_markup=keyboard(buttons))
+
+    async def staff_view(message, ticket, user_id):
+        label = 'Обращение' if ticket['kind'] == 'request' else 'Жалоба'
+        state = 'Закрыт' if ticket['closed_at'] else 'Открыт'
+        rows = [[('📜 История', f"mod:h:{ticket['id']}:0")]]
+        if ticket['closed_at']:
+            rows.append([('Переоткрыть', f"mod:open:{ticket['id']}")])
+        else:
+            rows.extend([[('Ответить в диалог', f"mod:reply:{ticket['id']}")],
+                         [('Закрыть', f"mod:close:{ticket['id']}")]])
+        if user_id == settings.admin_id and ticket['kind'] == 'complaint' and store.game()['drawn_at'] and not store.game()['ended_at']:
+            rows.append([('🚫 Исключить участника', f"admin:ban:t:{ticket['id']}")])
+        rows.append([('↩️ К тикетам', 'mod:list:o:0')])
+        await message.answer(f"Тикет №{ticket['id']}\n{label}\n{state}\n\n{ticket['reason']}",
+                             reply_markup=keyboard(rows))
+
+    def subject_ticket(token, user):
+        return store.db.execute('''SELECT t.* FROM tickets t WHERE t.subject_token=? AND t.subject_id=?
+            AND (t.kind='request' OR EXISTS (SELECT 1 FROM ticket_messages m
+                 WHERE m.ticket_id=t.id AND m.side='staff'))''', (token, user)).fetchone()
+
+    async def subject_list(message, user, page):
+        if page < 0:
+            return
+        tickets = store.db.execute('''SELECT t.*,
+            COALESCE((SELECT MAX(created_at) FROM ticket_messages m WHERE m.ticket_id=t.id),t.created_at) AS recent
+            FROM tickets t WHERE t.subject_id=? AND (t.kind='request' OR EXISTS
+            (SELECT 1 FROM ticket_messages m WHERE m.ticket_id=t.id AND m.side='staff'))
+            ORDER BY recent DESC,t.id DESC LIMIT 11 OFFSET ?''', (user, page * 10)).fetchall()
+        rows = [[('Обращение' if t['kind'] == 'request' else 'Диалог с модерацией',
+                  f"tk:v:{t['subject_token']}")] for t in tickets[:10]]
+        nav = []
+        if page:
+            nav.append(('⬅️', f'tk:list:{page-1:x}'))
+        if len(tickets) > 10:
+            nav.append(('➡️', f'tk:list:{page+1:x}'))
+        if nav:
+            rows.append(nav)
+        rows.append([('↩️ В меню', 'menu')])
+        await message.answer('Сообщения модерации' if tickets else 'Диалогов нет', reply_markup=keyboard(rows))
+
+    async def subject_view(message, ticket):
+        token = ticket['subject_token']
+        text = ('Твоё обращение:\n' + ticket['reason']) if ticket['kind'] == 'request' else 'Диалог с модерацией'
+        text += '\n\nЗакрыт' if ticket['closed_at'] else '\n\nОткрыт'
+        rows = [[('📜 История', f'tk:h:{token}:0')]]
+        if not ticket['closed_at']:
+            rows.append([('Ответить модерации', f'tk:r:{token}')])
+        rows.append([('↩️ К диалогам', 'tk:list:0')])
+        await message.answer(text, reply_markup=keyboard(rows))
+
+    async def history_screen(message, ticket, page, staff):
+        if page < 0:
+            return
+        count = store.db.execute('SELECT COUNT(*) FROM ticket_messages WHERE ticket_id=?', (ticket['id'],)).fetchone()[0]
+        item = store.db.execute('SELECT * FROM ticket_messages WHERE ticket_id=? ORDER BY id DESC LIMIT 1 OFFSET ?',
+                                (ticket['id'], page)).fetchone()
+        if item is None and page:
+            return
+        text = (('Модерация' if item['side'] == 'staff' else 'Пользователь') + '\n\n' + item['body']) if item else 'История пуста'
+        base = f"mod:h:{ticket['id']}:" if staff else f"tk:h:{ticket['subject_token']}:"
+        encode = str if staff else lambda n: f'{n:x}'
+        nav = []
+        if page:
+            nav.append(('Новее', base + encode(page - 1)))
+        if page + 1 < count:
+            nav.append(('Старее', base + encode(page + 1)))
+        rows = [nav] if nav else []
+        rows.append([('↩️ Назад', f"mod:view:{ticket['id']}" if staff else f"tk:v:{ticket['subject_token']}")])
+        await message.answer(text, reply_markup=keyboard(rows))
+
+    async def ban_reason_screen(message, admin_id, person, label):
+        forms[admin_id] = {'stage': 'ban_reason', 'target_id': person['user_id'], 'label': label,
+                           'round_id': store.game()['round_id']}
+        await message.answer(f'Исключить {label}? Выбери причину.', reply_markup=keyboard([
+            [('Не может получить или вручить подарок', 'admin:ban:reason:unavailable')],
+            [('Нарушение правил', 'admin:ban:reason:rules')], [('↩️ В меню', 'menu')]]))
+
+    async def advance(message, user, value):
+        form = forms[user]
+        if store.game()['drawn_at'] is not None:
+            forms.pop(user, None)
+            await message.answer('Регистрация и редактирование закрыты.')
+            return
+        if form['stage'] == 'wishes':
+            form['wishes'] = value
+            form['stage'] = 'exclusions'
+            await field(message, form)
+            return
+        username = message.from_user.username
+        if not username:
+            await message.answer('Установи @username в Telegram и вернись к этому шагу.')
+            await field(message, form)
+            return
+        if store.save_profile(user, username, form['wishes'], value):
+            forms.pop(user, None)
+            await message.answer('Анкета сохранена.')
+        else:
+            forms.pop(user, None)
+            await message.answer('Регистрация и редактирование закрыты.')
+
+    @router.callback_query()
+    async def callback(query):
+        await query.answer()
+        user = query.from_user.id
+        try:
+            round_hex, key = query.data.split(':', 1)
+        except (AttributeError, ValueError):
+            return
+        if round_hex != f"{store.game()['round_id']:x}":
+            await query.message.answer('Эта кнопка относится к прошлой игре. Открой /start.')
+            return
+        if key == 'menu':
+            await menu(query.message, user)
+        elif key == 'support':
+            forms.pop(user, None)
+            await support_screen(query.message)
+        elif key == 'support:request':
+            forms[user] = {'stage': 'ticket_new', 'kind': 'request', 'subject_id': user,
+                           'round_id': store.game()['round_id']}
+            await query.message.answer('Напиши обращение до 1000 символов. Не указывай имена, ники и контакты.',
+                                       reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+        elif key == 'support:complaint':
+            forms.pop(user, None)
+            rows = []
+            if store.db.execute('SELECT 1 FROM assignments WHERE recipient_id=?', (user,)).fetchone():
+                rows.append([('На моего Санту', 'support:complaint:santa')])
+            if store.db.execute('SELECT 1 FROM assignments WHERE santa_id=?', (user,)).fetchone():
+                rows.append([('На моего получателя', 'support:complaint:recipient')])
+            rows.extend([[('На другого участника', 'support:complaint:other')], [('↩️ В меню', 'menu')]])
+            await query.message.answer('На кого жалоба?', reply_markup=keyboard(rows))
+        elif key.startswith('support:complaint:'):
+            role = key.removeprefix('support:complaint:')
+            forms.pop(user, None)
+            if role == 'other':
+                forms[user] = {'stage': 'complaint_lookup', 'round_id': store.game()['round_id']}
+                await query.message.answer('Пришли точный @username участника.',
+                                           reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+                return
+            if role not in ('santa', 'recipient'):
+                return
+            column = 'recipient_id' if role == 'santa' else 'santa_id'
+            edge = store.db.execute(f'SELECT * FROM assignments WHERE {column}=?', (user,)).fetchone()
+            if edge is None:
+                await query.message.answer('Назначения нет. Выбери адресата заново или отправь обращение.')
+                return
+            subject = edge['santa_id'] if role == 'santa' else edge['recipient_id']
+            forms[user] = {'stage': 'ticket_new', 'kind': 'complaint', 'subject_id': subject,
+                           'edge_id': edge['id'], 'role': role, 'round_id': store.game()['round_id']}
+            await query.message.answer('Напиши жалобу до 1000 символов. Не указывай имена, ники и контакты.',
+                                       reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+        elif key.startswith('mod:'):
+            forms.pop(user, None)
+            if not is_staff(user):
+                return
+            parts = key.split(':')
+            try:
+                if len(parts) == 4 and parts[1] == 'list':
+                    await staff_list(query.message, parts[2], int(parts[3]))
+                    return
+                ticket_id = int(parts[2])
+                if not 1 <= ticket_id < 2**63:
+                    return
+                ticket = store.db.execute('SELECT * FROM tickets WHERE id=?', (ticket_id,)).fetchone()
+                if ticket is None:
+                    await query.message.answer('Тикет не найден.')
+                    return
+                action = parts[1]
+                if action == 'view' and len(parts) == 3:
+                    await staff_view(query.message, ticket, user)
+                elif action == 'h' and len(parts) == 4:
+                    await history_screen(query.message, ticket, int(parts[3]), True)
+                elif action == 'reply' and len(parts) == 3 and not ticket['closed_at']:
+                    forms[user] = {'stage': 'ticket_reply', 'side': 'staff', 'ticket_id': ticket_id,
+                                   'round_id': store.game()['round_id']}
+                    await query.message.answer('Напиши ответ до 1000 символов. Не указывай идентифицирующие данные.',
+                                               reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+                elif action in ('close', 'open') and len(parts) == 3:
+                    closed = datetime.now(timezone.utc).isoformat() if action == 'close' else None
+                    store.db.execute('UPDATE tickets SET closed_at=? WHERE id=? AND (closed_at IS NULL)=?',
+                                     (closed, ticket_id, action == 'close'))
+                    store.db.commit()
+                    await staff_view(query.message, store.db.execute('SELECT * FROM tickets WHERE id=?', (ticket_id,)).fetchone(), user)
+            except (ValueError, IndexError, OverflowError):
+                return
+        elif key.startswith('tk:'):
+            forms.pop(user, None)
+            parts = key.split(':')
+            try:
+                if len(parts) == 3 and parts[1] == 'list':
+                    await subject_list(query.message, user, int(parts[2], 16))
+                    return
+                token = parts[2]
+                ticket = subject_ticket(token, user)
+                if ticket is None:
+                    return
+                if parts[1] == 'v' and len(parts) == 3:
+                    await subject_view(query.message, ticket)
+                elif parts[1] == 'h' and len(parts) == 4:
+                    await history_screen(query.message, ticket, int(parts[3], 16), False)
+                elif parts[1] == 'r' and len(parts) == 3 and not ticket['closed_at']:
+                    forms[user] = {'stage': 'ticket_reply', 'side': 'subject', 'ticket_id': ticket['id'],
+                                   'round_id': store.game()['round_id']}
+                    await query.message.answer('Напиши ответ до 1000 символов. Не указывай идентифицирующие данные.',
+                                               reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+            except (ValueError, IndexError, OverflowError):
+                return
+        elif key.startswith('admin:ban:t:') and user == settings.admin_id:
+            try:
+                ticket_id = int(key.removeprefix('admin:ban:t:'))
+                if not 1 <= ticket_id < 2**63:
+                    return
+            except ValueError:
+                return
+            ticket = store.db.execute("SELECT * FROM tickets WHERE id=? AND kind='complaint'", (ticket_id,)).fetchone()
+            person = store.participant(ticket['subject_id']) if ticket else None
+            game = store.game()
+            if not person or person['blocked_at'] is not None or not game['drawn_at'] or game['ended_at']:
+                await query.message.answer('Исключение недоступно или участник не найден.')
+                return
+            await ban_reason_screen(query.message, user, person, f'адресата тикета №{ticket_id}')
+        elif key == 'admin:menu' and user == settings.admin_id:
+            forms.pop(user, None)
+            await admin_menu(query.message)
+        elif key == 'admin:reset' and user == settings.admin_id:
+            forms.pop(user, None)
+            sent = await query.message.answer('Удалить все анкеты, назначения, статусы, исключения, тикеты с перепиской и итоги? Права модераторов сохранятся. Старая ссылка и кнопки перестанут работать. Отменить нельзя.',
+                reply_markup=keyboard([[('🧹 Да, сбросить всё', 'admin:reset:confirm')], [('↩️ В меню', 'menu')]]))
+            forms[user] = {'stage': 'reset_confirm', 'message_id': sent.message_id, 'round_id': store.game()['round_id']}
+        elif key == 'admin:reset:confirm' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if form.get('stage') != 'reset_confirm' or form.get('message_id') != query.message.message_id:
+                return
+            async with lock:
+                changed = store.reset(form['round_id'], getattr(settings, 'draw_at', None))
+                if changed:
+                    forms.clear()
+            if changed:
+                await admin_menu(query.message)
+            else:
+                forms.pop(user, None)
+                await query.message.answer('Эта кнопка относится к прошлой игре. Открой /start.')
+        elif key == 'admin:finish' and user == settings.admin_id:
+            forms.pop(user, None)
+            game = store.game()
+            if not game['drawn_at']:
+                await query.message.answer('Сначала проведи жеребьёвку')
+            elif game['ended_at']:
+                await results_screen(query.message)
+            else:
+                sent = await query.message.answer('Завершить игру? После этого участники больше не смогут подтвердить получение подарка.',
+                    reply_markup=keyboard([[('✅ Завершить', 'admin:finish:confirm')], [('↩️ В меню', 'menu')]]))
+                forms[user] = {'stage': 'finish_confirm', 'message_id': sent.message_id, 'round_id': game['round_id']}
+        elif key == 'admin:finish:confirm' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if form.get('stage') != 'finish_confirm' or form.get('message_id') != query.message.message_id:
+                return
+            forms.pop(user, None)
+            async with lock:
+                store.finish(form['round_id'], datetime.now(timezone.utc))
+            await results_screen(query.message)
+        elif key.startswith('admin:results:') and user == settings.admin_id:
+            forms.pop(user, None)
+            try:
+                page = int(key.removeprefix('admin:results:'))
+                if page > 2**31:
+                    return
+            except ValueError:
+                return
+            await results_screen(query.message, page)
+        elif key == 'admin:mods:add' and user == settings.admin_id:
+            forms[user] = {'stage': 'mod_add', 'round_id': store.game()['round_id']}
+            await query.message.answer('Пришли числовой ID из /id.',
+                                       reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+        elif key.startswith('admin:mods:revoke:') and user == settings.admin_id:
+            try:
+                target = int(key.removeprefix('admin:mods:revoke:'), 16)
+            except ValueError:
+                return
+            if not (1 <= target < 2**52) or not store.db.execute(
+                    'SELECT 1 FROM moderators WHERE user_id=?', (target,)).fetchone():
+                await moderators_screen(query.message)
+                return
+            sent = await query.message.answer(f'Отозвать права у {target}?', reply_markup=keyboard([
+                [('✅ Да, отозвать', 'admin:mods:confirm')], [('↩️ В меню', 'menu')]]))
+            forms[user] = {'stage': 'mod_revoke', 'target_id': target,
+                           'message_id': sent.message_id, 'round_id': store.game()['round_id']}
+        elif key == 'admin:mods:confirm' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if form.get('stage') != 'mod_revoke' or form.get('message_id') != query.message.message_id:
+                return
+            forms.pop(user, None)
+            store.db.execute('DELETE FROM moderators WHERE user_id=?', (form['target_id'],))
+            store.db.commit()
+            await moderators_screen(query.message)
+        elif key.startswith('admin:mods:') and user == settings.admin_id:
+            try:
+                page = int(key.removeprefix('admin:mods:'))
+            except ValueError:
+                return
+            forms.pop(user, None)
+            await moderators_screen(query.message, page)
+        elif key == 'admin:ban' and user == settings.admin_id:
+            game = store.game()
+            forms.pop(user, None)
+            if not game['drawn_at'] or game['ended_at']:
+                await query.message.answer('Исключение доступно только во время обмена подарками.')
+                return
+            forms[user] = {'stage': 'ban_lookup', 'round_id': game['round_id']}
+            await query.message.answer('Пришли числовой Telegram ID из /id или точный @username участника.',
+                                       reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+        elif key.startswith('admin:ban:reason:') and user == settings.admin_id:
+            form = forms.get(user, {})
+            reason = key.removeprefix('admin:ban:reason:')
+            if form.get('stage') != 'ban_reason' or reason not in ('unavailable', 'rules'):
+                return
+            label = form['label']
+            sent = await query.message.answer(f'Исключить {label}? Отменить нельзя.', reply_markup=keyboard([
+                [('🚫 Да, исключить', 'admin:ban:confirm')], [('↩️ В меню', 'menu')]]))
+            form.update(stage='ban_confirm', reason=reason, message_id=sent.message_id)
+        elif key == 'admin:ban:confirm' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if form.get('stage') != 'ban_confirm' or form.get('message_id') != query.message.message_id:
+                return
+            forms.pop(user, None)
+            async with lock:
+                changed = store.exclude(form['target_id'], form['reason'], form['round_id'],
+                                        datetime.now(timezone.utc))
+            await query.message.answer('Участник исключён.' if changed else 'Исключение недоступно или участник не найден.')
+        elif key == 'admin:draw' and user == settings.admin_id:
+            forms.pop(user, None)
+            game = store.game()
+            if game['ended_at']:
+                await query.message.answer('Игра завершена. Для новой игры сначала сбрось текущую.')
+            elif game['drawn_at']:
+                await query.message.answer('Жеребьёвка уже состоялась')
+            elif store.count() < 3:
+                await query.message.answer('Для одного круга нужны минимум 3 участника')
+            else:
+                sent = await query.message.answer('Запустить жеребьёвку?', reply_markup=keyboard([
+                    [('🎲 Да, запустить', 'admin:draw:confirm')], [('↩️ В меню', 'menu')]]))
+                forms[user] = {'stage': 'draw_confirm', 'message_id': sent.message_id}
+        elif key == 'admin:draw:confirm' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if form.get('stage') != 'draw_confirm' or form.get('message_id') != query.message.message_id:
+                return
+            forms.pop(user, None)
+            async with lock:
+                if round_hex != f"{store.game()['round_id']:x}":
+                    await query.message.answer('Эта кнопка относится к прошлой игре. Открой /start.')
+                    return
+                result = store.draw(datetime.now(timezone.utc))
+            await query.message.answer({'ok': 'Жеребьёвка проведена.', 'too_few': 'Для одного круга нужны минимум 3 участника',
+                                        'drawn': 'Жеребьёвка уже состоялась',
+                                        'ended': 'Игра завершена. Для новой игры сначала сбрось текущую.'}[result])
+        elif key == 'recipient':
+            forms.pop(user, None)
+            row = store.db.execute('SELECT id FROM assignments WHERE santa_id=?', (user,)).fetchone()
+            card = recipient_card(store, row['id'], user) if row else None
+            if card:
+                await query.message.answer(card[0], reply_markup=card[1])
+            else:
+                await query.message.answer('Назначения нет')
+        elif key == 'incoming':
+            forms.pop(user, None)
+            row = store.db.execute('SELECT id FROM assignments WHERE recipient_id=?', (user,)).fetchone()
+            card = incoming_card(store, row['id'], user) if row else None
+            await query.message.answer(card[0] if card else 'Назначения нет',
+                                       reply_markup=card[1] if card else None)
+        elif key.startswith('gift:'):
+            parts = key.split(':')
+            try:
+                action, raw_edge = parts[1:3]
+                edge_id = int(raw_edge, 16)
+                if edge_id <= 0 or edge_id > 2**63 - 1 or f'{edge_id:x}' != raw_edge:
+                    return
+                if action == 'received' and len(parts) == 3:
+                    revision = None
+                elif action in ('ready', 'unready', 'reveal', 'confirm') and len(parts) == 4:
+                    revision = int(parts[3], 16)
+                    if revision < 0 or revision > 2**63 - 1 or f'{revision:x}' != parts[3]:
+                        return
+                else:
+                    return
+            except ValueError:
+                return
+            except IndexError:
+                return
+            if action == 'reveal':
+                forms.pop(user, None)
+                edge = store.db.execute('SELECT * FROM assignments WHERE id=?', (edge_id,)).fetchone()
+                if (edge and edge['santa_id'] == user and edge['ready'] and not edge['revealed']
+                        and edge['revision'] == revision and chat_target(store, edge_id, 'recipient', user)):
+                    sent = await query.message.answer('Получатель увидит твой @ник. Отменить раскрытие нельзя.',
+                        reply_markup=keyboard([[('✅ Да, раскрыть', f'gift:confirm:{edge_id:x}:{revision:x}')],
+                                               [('↩️ В меню', 'menu')]]))
+                    forms[user] = {'stage': 'reveal_confirm', 'message_id': sent.message_id,
+                                   'edge_id': edge_id, 'revision': revision}
+                else:
+                    card = recipient_card(store, edge_id, user)
+                    await query.message.answer(card[0] if card else 'Назначения нет',
+                                               reply_markup=card[1] if card else None)
+                return
+            if action == 'confirm':
+                form = forms.get(user, {})
+                if (form.get('stage') != 'reveal_confirm' or form.get('message_id') != query.message.message_id
+                        or form.get('edge_id') != edge_id or form.get('revision') != revision):
+                    return
+                action = 'reveal'
+            forms.pop(user, None)
+            changed = store.gift_action(action, edge_id, user, revision, datetime.now(timezone.utc))
+            if action == 'received' and changed:
+                await query.message.answer('✅ Получение подарка подтверждено.')
+            else:
+                card = (incoming_card(store, edge_id, user) if action == 'received'
+                        else recipient_card(store, edge_id, user))
+                await query.message.answer(card[0] if card else 'Назначения нет',
+                                           reply_markup=card[1] if card else None)
+        elif key.startswith('chat:'):
+            forms.pop(user, None)
+            parts = key.split(':')
+            try:
+                role, raw_edge = parts[1:]
+                edge_id = int(raw_edge, 16)
+                if edge_id <= 0 or edge_id > 2**63 - 1 or f'{edge_id:x}' != raw_edge:
+                    raise ValueError
+            except (ValueError, IndexError):
+                return
+            if chat_target(store, edge_id, role, user) is None:
+                await query.message.answer('Назначения нет или игра завершена.')
+                return
+            forms[user] = {'stage': 'chat', 'edge_id': edge_id, 'role': role,
+                           'round_id': store.game()['round_id']}
+            target = 'получателю' if role == 'recipient' else 'твоему Санте'
+            await query.message.answer(f'Напиши сообщение {target}. Не вставляй имя или контакты, если нужна анонимность.',
+                                       reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+        elif key == 'stats':
+            forms.pop(user, None)
+            await query.message.answer(f'Участников в игре: {store.count()}')
+        elif key == 'rules':
+            forms.pop(user, None)
+            await query.message.answer(GIFT_BUDGET + '\n\nУчитывай пожелания и не дари то, что есть в стоп-листе. Не пиши получателю напрямую: для общения и передачи подарка пользуйся ботом.')
+        elif (key == 'reg:accept' or key.startswith('reg:skip:')) and store.game()['drawn_at'] is not None:
+            forms.pop(user, None)
+            await query.message.answer('Регистрация и редактирование закрыты.')
+        elif key in ('reg:join', 'reg:edit'):
+            participant = store.participant(user)
+            if store.game()['drawn_at'] is not None:
+                forms.pop(user, None)
+                await query.message.answer('Регистрация и редактирование закрыты.')
+            elif participant and participant['blocked_at'] is not None:
+                forms.pop(user, None)
+                await query.message.answer('Ты больше не участвуешь в игре.')
+            elif key == 'reg:edit' and participant:
+                forms[user] = {'stage': 'wishes'}
+                await field(query.message, forms[user])
+            elif key == 'reg:join' and (participant or forms.get(user, {}).get('stage') == 'invite'):
+                if participant:
+                    forms[user] = {'stage': 'wishes'}
+                    await field(query.message, forms[user])
+                else:
+                    sent = await query.message.answer('Регистрируясь, ты обязуешься не выбывать из игры и подготовить подарок для своего получателя. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GIFT_BUDGET, reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
+                    forms[user] = {'stage': 'consent', 'message_id': sent.message_id}
+            else:
+                await query.message.answer('Возьми актуальную ссылку у организатора.')
+        elif key == 'reg:accept' and forms.get(user, {}).get('stage') == 'consent' and forms[user].get('message_id') == query.message.message_id:
+            if store.game()['drawn_at'] is not None:
+                forms.pop(user, None)
+                await query.message.answer('Регистрация и редактирование закрыты.')
+            else:
+                forms[user] = {'stage': 'wishes'}
+                await field(query.message, forms[user])
+        elif (key.startswith('reg:skip:') and forms.get(user, {}).get('stage') == key.removeprefix('reg:skip:')
+              and forms[user].get('message_id') == query.message.message_id):
+            # Callback messages are authored by the bot; use the actual user for username.
+            await advance_callback(query, user)
+
+    async def advance_callback(query, user):
+        form = forms[user]
+        if store.game()['drawn_at'] is not None:
+            forms.pop(user, None)
+            await query.message.answer('Регистрация и редактирование закрыты.')
+            return
+        if form['stage'] == 'wishes':
+            form['wishes'] = ''
+            form['stage'] = 'exclusions'
+            await field(query.message, form)
+        elif not query.from_user.username:
+            await query.message.answer('Установи @username в Telegram и вернись к этому шагу.')
+            await field(query.message, form)
+        else:
+            saved = store.save_profile(user, query.from_user.username, form['wishes'], '')
+            forms.pop(user, None)
+            await query.message.answer('Анкета сохранена.' if saved else 'Регистрация и редактирование закрыты.')
+
+    @router.message()
+    async def input_text(message):
+        user = message.from_user.id
+        form = forms.get(user)
+        if not form:
+            return
+        if form.get('stage') == 'complaint_lookup':
+            if form['round_id'] != store.game()['round_id']:
+                forms.pop(user, None)
+                await message.answer('Игра изменилась. Выбери адресата заново.')
+                return
+            text = (message.text or '').strip()
+            matches = (store.db.execute('SELECT * FROM participants WHERE username=? COLLATE NOCASE',
+                                        (text[1:],)).fetchall() if text.startswith('@') else [])
+            if len(matches) != 1 or matches[0]['user_id'] == user:
+                await message.answer('Проверь ник, выбери адресата заново или отправь обращение.')
+                return
+            forms[user] = {'stage': 'ticket_new', 'kind': 'complaint',
+                           'subject_id': matches[0]['user_id'], 'round_id': form['round_id']}
+            await message.answer('Напиши жалобу до 1000 символов. Не указывай имена, ники и контакты.',
+                                 reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+            return
+        if form.get('stage') in ('ticket_new', 'ticket_reply'):
+            if form['round_id'] != store.game()['round_id']:
+                forms.pop(user, None)
+                await message.answer('Игра изменилась. Открой поддержку заново.')
+                return
+            if form['stage'] == 'ticket_reply':
+                ticket = store.db.execute('SELECT * FROM tickets WHERE id=?', (form['ticket_id'],)).fetchone()
+                permitted = (ticket is not None and not ticket['closed_at'] and
+                             (is_staff(user) if form['side'] == 'staff' else
+                              subject_ticket(ticket['subject_token'], user) is not None))
+                if not permitted:
+                    forms.pop(user, None)
+                    await message.answer('Диалог закрыт или доступ недоступен.')
+                    return
+            text = (message.text or '').strip()
+            if not text or len(text) > 1000 or message.forward_origin is not None:
+                await message.answer('Отправь непересланный текст длиной до 1000 символов, без вложений.')
+                return
+            now = datetime.now(timezone.utc)
+            if form['stage'] == 'ticket_new':
+                saved = store.create_ticket(form['kind'], form['subject_id'], user, text,
+                    form['round_id'], now, form.get('edge_id'), form.get('role'))
+                answer = ('Обращение сохранено' if form['kind'] == 'request' else 'Жалоба сохранена') if saved else 'Проверь адресата и выбери его заново или отправь обращение.'
+            else:
+                saved = store.reply_ticket(form['ticket_id'], user, settings.admin_id, form['side'],
+                                           text, form['round_id'], now)
+                answer = ('Ответ сохранён и поставлен на доставку.' if form['side'] == 'staff'
+                          else 'Ответ сохранён.') if saved else 'Диалог закрыт или доступ недоступен.'
+            forms.pop(user, None)
+            await message.answer(answer)
+            return
+        if form.get('stage') == 'mod_add':
+            if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
+                forms.pop(user, None)
+                return
+            text = (message.text or '').strip()
+            if not text.isascii() or not text.isdecimal() or len(text) > 16 or not (1 <= int(text) < 2**52):
+                await message.answer('Пришли числовой ID от 1 до 4503599627370495.')
+                return
+            target = int(text)
+            if target == settings.admin_id:
+                await message.answer('Администратору не нужно выдавать права модератора.')
+                return
+            store.db.execute('INSERT OR IGNORE INTO moderators(user_id) VALUES (?)', (target,))
+            store.db.commit()
+            forms.pop(user, None)
+            await moderators_screen(message)
+            return
+        if form.get('stage') == 'ban_lookup':
+            if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
+                forms.pop(user, None)
+                return
+            text = (message.text or '').strip()
+            if text.isascii() and text.isdecimal() and len(text) <= 16:
+                rows = store.db.execute('SELECT * FROM participants WHERE user_id=?', (int(text),)).fetchall()
+            elif text.startswith('@'):
+                rows = store.db.execute('SELECT * FROM participants WHERE username=? COLLATE NOCASE', (text[1:],)).fetchall()
+            else:
+                rows = []
+            if len(rows) > 1:
+                await message.answer('Несколько участников с таким ником. Пришли числовой ID.')
+            elif not rows or rows[0]['blocked_at'] is not None:
+                await message.answer('Участник не найден')
+            else:
+                await ban_reason_screen(message, user, rows[0], '@' + rows[0]['username'])
+            return
+        if form.get('stage') == 'chat':
+            target = chat_target(store, form['edge_id'], form['role'], user)
+            if target is None or form['round_id'] != store.game()['round_id']:
+                forms.pop(user, None)
+                await message.answer('Назначения нет или игра завершена.')
+                return
+            text = (message.text or '').strip()
+            if not text or len(text) > 1500 or message.forward_origin is not None:
+                await message.answer('Отправь непересланный текст длиной до 1500 символов, без вложений.')
+                return
+            role = form['role']
+            title = '🎅 Сообщение от твоего Санты' if role == 'recipient' else '🎁 Сообщение от твоего получателя'
+            reverse = 'santa' if role == 'recipient' else 'recipient'
+            try:
+                await message.bot.send_message(target, title + '\n\n' + text, parse_mode=None,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    reply_markup=keyboard([[('💬 Ответить', f"chat:{reverse}:{form['edge_id']:x}")]]))
+            except TelegramAPIError:
+                await message.answer('Не удалось отправить сообщение. Попробуй ещё раз.')
+                return
+            forms.pop(user, None)
+            await message.answer('Сообщение отправлено')
+            return
+        if form.get('stage') not in ('wishes', 'exclusions'):
+            return
+        text = (message.text or '').strip()
+        if not text or len(text) > 800:
+            await message.answer('Введи непустой текст длиной до 800 символов или выбери пропуск.')
+            await field(message, form)
+            return
+        await advance(message, user, text)
+
+    return router

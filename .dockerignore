@@ -1,0 +1,7 @@
+*
+!pyproject.toml
+!bitsanta/
+bitsanta/*
+!bitsanta/*.py
+**/__pycache__/
+**/*.py[cod]

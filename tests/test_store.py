@@ -1,0 +1,180 @@
+import os
+import asyncio
+from datetime import datetime, timezone
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from bitsanta.__main__ import Settings
+from bitsanta.store import GameStore
+
+
+class SettingsTests(unittest.TestCase):
+    def test_configuration(self):
+        base = {'BOT_TOKEN': '123:secret', 'ADMIN_ID': '123', 'INVITE_CODE': 'abcdefghijklmnop'}
+        with patch.dict(os.environ, base, clear=True):
+            self.assertIsNone(Settings.from_env().draw_at)
+            self.assertEqual(Settings.from_env().db_path, 'bitsanta.sqlite3')
+        for name, value in [('BOT_TOKEN', ''), ('ADMIN_ID', '-1'), ('INVITE_CODE', 'bad'), ('DRAW_AT', '2026-01-01T10:00:00')]:
+            with self.subTest(name=name), patch.dict(os.environ, {**base, name: value}, clear=True):
+                with self.assertRaisesRegex(ValueError, name):
+                    Settings.from_env()
+        with patch.dict(os.environ, {**base, 'DRAW_AT': '2026-12-20T18:00:00+03:00'}, clear=True):
+            self.assertEqual(Settings.from_env().draw_at.utcoffset().total_seconds(), 10800)
+
+
+class StoreTests(unittest.TestCase):
+    def test_profiles_and_phase(self):
+        store = GameStore(':memory:')
+        try:
+            self.assertTrue(store.save_profile(1, 'alice', 'книга', 'печенье'))
+            self.assertTrue(store.save_profile(1, 'alice', 'новое', 'еда'))
+            self.assertEqual(store.count(), 1)
+            self.assertEqual(store.participant(1)['wishes'], 'новое')
+            store.db.execute("UPDATE game SET drawn_at='2026-01-01T00:00:00+00:00'")
+            store.db.commit()
+            self.assertFalse(store.save_profile(2, 'bob', '', ''))
+            self.assertEqual(store.count(), 1)
+        finally:
+            store.close()
+
+    def test_draw_cycles_and_persistence(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        for size in (3, 7):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, 'game.sqlite3')
+                store = GameStore(path)
+                self.assertEqual(store.draw(now), 'too_few')
+                for user in range(1, size + 1):
+                    self.assertTrue(store.save_profile(user, f'u{user}', '', ''))
+                    if user == 2:
+                        self.assertEqual(store.draw(now), 'too_few')
+                        self.assertIsNone(store.game()['drawn_at'])
+                self.assertEqual(store.draw(now), 'ok')
+                self.assertEqual(store.draw(now), 'drawn')
+                store.close()
+                store = GameStore(path)
+                rows = store.db.execute('SELECT santa_id, recipient_id FROM assignments').fetchall()
+                links = {row['santa_id']: row['recipient_id'] for row in rows}
+                visited = set()
+                current = 1
+                for _ in range(size):
+                    self.assertNotIn(current, visited)
+                    visited.add(current)
+                    current = links[current]
+                self.assertEqual(current, 1)
+                self.assertEqual(len(visited), size)
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], size)
+                store.close()
+
+    def test_exclusion_relinks_and_preserves_receipts(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        for confirmed in (None, (1, 2), (2, 3)):
+            with self.subTest(confirmed=confirmed):
+                store = GameStore(':memory:')
+                try:
+                    for i in range(1, 5):
+                        store.save_profile(i, f'user{i}', '', '')
+                    self.assertFalse(store.exclude(2, 'rules', 1, now))
+                    store.db.execute("UPDATE game SET drawn_at='2026-01-01T00:00:00+00:00'")
+                    store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                         [(1, 2), (2, 3), (3, 4), (4, 1)])
+                    if confirmed:
+                        store.db.execute('UPDATE assignments SET received_at=? WHERE santa_id=? AND recipient_id=?',
+                                         (now.isoformat(), *confirmed))
+                    store.db.commit()
+                    self.assertTrue(store.exclude(2, 'rules', 1, now))
+                    self.assertFalse(store.exclude(2, 'rules', 1, now))
+                    edges = {(r['santa_id'], r['recipient_id']): r for r in
+                             store.db.execute('SELECT * FROM assignments')}
+                    self.assertIn((3, 4), edges)
+                    self.assertIn((4, 1), edges)
+                    if confirmed:
+                        self.assertIn(confirmed, edges)
+                        self.assertIsNotNone(edges[confirmed]['received_at'])
+                        self.assertNotIn((1, 3), edges)
+                    else:
+                        self.assertIn((1, 3), edges)
+                        self.assertEqual(edges[(1, 3)]['revision'], 0)
+                        self.assertEqual(edges[(1, 3)]['ready'], 0)
+                    self.assertEqual(store.count(), 3)
+                    events = [(r['target_id'], r['kind']) for r in store.db.execute('SELECT * FROM outbox')]
+                    self.assertCountEqual(events, [(2, 'player_blocked'), (1, 'recipient_left'), (3, 'santa_left')])
+                finally:
+                    store.close()
+
+    def test_exclusion_never_creates_self_assignment(self):
+        store = GameStore(':memory:')
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        try:
+            for i in range(1, 3):
+                store.save_profile(i, f'user{i}', '', '')
+            store.db.execute("UPDATE game SET drawn_at='2026-01-01T00:00:00+00:00'")
+            store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)', [(1, 2), (2, 1)])
+            store.db.commit()
+            self.assertTrue(store.exclude(2, 'unavailable', 1, now))
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM assignments').fetchone()[0], 0)
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM outbox WHERE target_id=1').fetchone()[0], 2)
+        finally:
+            store.close()
+
+    def test_reset_in_all_phases(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        for phase in ('registration', 'exchange', 'ended'):
+            with self.subTest(phase=phase):
+                store = GameStore(':memory:')
+                try:
+                    for i in range(1, 4):
+                        store.save_profile(i, f'user{i}', '', '')
+                    store.db.execute('INSERT INTO moderators(user_id) VALUES (9)')
+                    store.db.commit()
+                    if phase != 'registration':
+                        self.assertEqual(store.draw(now), 'ok')
+                    if phase == 'ended':
+                        self.assertTrue(store.finish(1, now))
+                    self.assertTrue(store.reset(1, now))
+                    self.assertEqual(store.game()['round_id'], 2)
+                    self.assertIsNone(store.game()['drawn_at'])
+                    self.assertIsNone(store.game()['ended_at'])
+                    self.assertEqual(store.count(), 0)
+                    self.assertEqual(store.db.execute('SELECT COUNT(*) FROM moderators').fetchone()[0], 1)
+                    self.assertFalse(store.reset(1, now))
+                finally:
+                    store.close()
+
+
+class ShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resources_close_even_if_worker_failed(self):
+        from bitsanta.__main__ import main
+        store = MagicMock()
+        bot = MagicMock()
+        bot.get_me = AsyncMock(return_value=MagicMock(username='test_bot'))
+        bot.session.close = AsyncMock()
+        dispatcher = MagicMock()
+        async def polling(*args, **kwargs):
+            await asyncio.sleep(0)
+        async def failing_worker(*args, **kwargs):
+            raise RuntimeError('worker failed')
+        dispatcher.start_polling = polling
+        config = MagicMock(token='123:secret', db_path='unused')
+        with patch('bitsanta.__main__.Settings.from_env', return_value=config), \
+             patch('bitsanta.__main__.GameStore', return_value=store), \
+             patch('bitsanta.__main__.Bot', return_value=bot), \
+             patch('bitsanta.__main__.Dispatcher', return_value=dispatcher), \
+             patch('bitsanta.__main__.make_router', return_value=object()), \
+             patch('bitsanta.__main__.background_loop', failing_worker):
+            with self.assertRaisesRegex(RuntimeError, 'worker failed'):
+                await main()
+        bot.session.close.assert_awaited_once()
+        store.close.assert_called_once()
+
+    async def test_store_closes_if_bot_construction_fails(self):
+        from bitsanta.__main__ import main
+        store = MagicMock()
+        config = MagicMock(token='invalid', db_path='unused')
+        with patch('bitsanta.__main__.Settings.from_env', return_value=config), \
+             patch('bitsanta.__main__.GameStore', return_value=store), \
+             patch('bitsanta.__main__.Bot', side_effect=ValueError('invalid token')):
+            with self.assertRaises(ValueError):
+                await main()
+        store.close.assert_called_once()
