@@ -1001,3 +1001,71 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.game()['round_id'], round_id + 1)
             await self.send('/stats', user_id=90)
             self.assertEqual(self.session.sent[-1].text, 'Участников в игре: 0')
+
+    async def test_menu_navigation_on_information_and_ticket_screens(self):
+        def callbacks(message):
+            return [button.callback_data for row in message.reply_markup.inline_keyboard for button in row]
+
+        await self.send('/start')
+        self.assertNotIn('1:menu', callbacks(self.session.sent[-1]))
+        for action in ('1:rules', '1:stats', '1:support', '1:support:complaint'):
+            await self.click(action)
+            self.assertEqual(callbacks(self.session.sent[-1]).count('1:menu'), 1)
+            await self.click('1:menu')
+            self.assertIn('bitSanta', self.session.sent[-1].text)
+        for command in ('/help', '/id', '/stats'):
+            await self.send(command)
+            self.assertEqual(callbacks(self.session.sent[-1]).count('1:menu'), 1)
+        await self.send('/admin', user_id=1)
+        self.assertEqual(callbacks(self.session.sent[-1]).count('1:menu'), 1)
+        await self.click('1:support:request')
+        await self.send('Вопрос')
+        self.assertEqual(callbacks(self.session.sent[-1]).count('1:menu'), 1)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        await self.click(f"1:mod:view:{ticket['id']}", user_id=1)
+        self.assertIn('1:mod:list:o:0', callbacks(self.session.sent[-1]))
+        self.assertEqual(callbacks(self.session.sent[-1]).count('1:menu'), 1)
+        await self.click(f"1:mod:h:{ticket['id']}:0", user_id=1)
+        self.assertIn(f"1:mod:view:{ticket['id']}", callbacks(self.session.sent[-1]))
+        self.assertEqual(callbacks(self.session.sent[-1]).count('1:menu'), 1)
+        await self.click(f"1:tk:v:{ticket['subject_token']}")
+        self.assertIn('1:tk:list:0', callbacks(self.session.sent[-1]))
+        self.assertEqual(callbacks(self.session.sent[-1]).count('1:menu'), 1)
+
+    async def test_menu_navigation_on_notifications_and_chat(self):
+        now = datetime.now(timezone.utc)
+        for user in (1, 2):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.store.draw(now)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now)
+        notifications = [m for m in self.session.sent if isinstance(m, SendMessage)]
+        self.assertEqual(len(notifications), 2)
+        for message in notifications:
+            callbacks = [b.callback_data for row in message.reply_markup.inline_keyboard for b in row]
+            self.assertEqual(callbacks.count('1:menu'), 1)
+            self.assertTrue(any(':chat:recipient:' in callback for callback in callbacks))
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        await self.click(f"1:chat:recipient:{edge['id']:x}", user_id=1)
+        await self.send('Привет', user_id=1)
+        sent = [m for m in self.session.sent if isinstance(m, SendMessage) and 'Привет' in m.text]
+        self.assertEqual(len(sent), 1)
+        callbacks = [b.callback_data for row in sent[0].reply_markup.inline_keyboard for b in row]
+        self.assertIn('1:menu', callbacks)
+        self.assertIn(f"1:chat:santa:{edge['id']:x}", callbacks)
+        await self.click('1:menu', user_id=edge['recipient_id'])
+        self.assertIn('bitSanta', self.session.sent[-1].text)
+
+    async def test_menu_navigation_uses_current_round_and_cancels_forms(self):
+        await self.send('/start join_1_abcdefghijklmnop')
+        await self.click('1:reg:accept')
+        await self.send('книга')
+        await self.click('1:menu')
+        await self.send('печенье')
+        self.assertEqual(self.store.count(), 0)
+        self.store.db.execute('UPDATE game SET round_id=2')
+        self.store.db.commit()
+        await self.click('1:rules')
+        markup = self.session.sent[-1].reply_markup
+        self.assertEqual(markup.inline_keyboard[0][0].callback_data, '2:menu')
+        await self.click('2:menu')
+        self.assertIn('bitSanta', self.session.sent[-1].text)

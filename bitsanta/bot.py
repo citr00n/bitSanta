@@ -16,6 +16,16 @@ GIFT_BUDGET = ('Минимальный бюджет подарка — 500 ₽. 
 GUIDANCE = 'Пожелания — ориентир, а не требование купить конкретную вещь.'
 
 
+def _with_menu(store, markup):
+    callback = f"{store.game()['round_id']:x}:menu"
+    if markup and any(button.callback_data == callback
+                      for row in markup.inline_keyboard for button in row):
+        return markup
+    rows = list(markup.inline_keyboard) if markup else []
+    rows.append([InlineKeyboardButton(text='↩️ В меню', callback_data=callback)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def recipient_card(store, assignment_id, santa_id, controls=True):
     row = store.db.execute('''SELECT a.*, p.username, p.wishes, p.exclusions,
         p.blocked_at AS recipient_blocked, s.blocked_at AS santa_blocked
@@ -160,7 +170,7 @@ async def process_cycle(store, settings, bot, lock, now):
                 card = exclusion_card(store, row)
             try:
                 if card is not None:
-                    await bot.send_message(row['target_id'], card[0], reply_markup=card[1])
+                    await bot.send_message(row['target_id'], card[0], reply_markup=_with_menu(store, card[1]))
             except TelegramRetryAfter as exc:
                 retry = now + timedelta(seconds=max(1, exc.retry_after))
                 store.db.execute('UPDATE outbox SET not_before=? WHERE id=?', (retry.isoformat(), row['id']))
@@ -193,6 +203,10 @@ def make_router(store, settings, bot_username, lock=None):
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=text, callback_data=prefix + key) for text, key in row]
             for row in rows])
+
+    async def _answer(message, text, **kwargs):
+        markup = kwargs.pop('reply_markup', None)
+        return await message.answer(text, reply_markup=_with_menu(store, markup), **kwargs)
 
     def is_staff(user_id):
         return (user_id == settings.admin_id or
@@ -228,12 +242,12 @@ def make_router(store, settings, bot_username, lock=None):
 
     async def field(message, form):
         label = 'Расскажи о своих пожеланиях.' if form['stage'] == 'wishes' else 'Что не стоит дарить? Например, сладости, печенье или любая еда.'
-        sent = await message.answer(f'{GIFT_BUDGET}\n\n{GUIDANCE}\n\n{label}', reply_markup=keyboard([
+        sent = await _answer(message, f'{GIFT_BUDGET}\n\n{GUIDANCE}\n\n{label}', reply_markup=keyboard([
             [('➖ Ничего не указывать', 'reg:skip:' + form['stage'])], [('↩️ В меню', 'menu')]]))
         form['message_id'] = sent.message_id
 
     async def registration_consent(message, user_id):
-        sent = await message.answer('Регистрируясь, ты обязуешься не выбывать из игры и подготовить подарок для своего получателя. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GIFT_BUDGET, reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
+        sent = await _answer(message, 'Регистрируясь, ты обязуешься не выбывать из игры и подготовить подарок для своего получателя. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GIFT_BUDGET, reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
         forms[user_id] = {'stage': 'consent', 'message_id': sent.message_id}
 
     @router.message(CommandStart())
@@ -252,7 +266,7 @@ def make_router(store, settings, bot_username, lock=None):
                 else:
                     await menu(message, user)
                 return
-            await message.answer('Ссылка или токен недействительны. Возьми актуальные данные у организатора.')
+            await _answer(message, 'Ссылка или токен недействительны. Возьми актуальные данные у организатора.')
         await menu(message, user)
 
     @router.message(Command('menu'))
@@ -272,15 +286,15 @@ def make_router(store, settings, bot_username, lock=None):
             text += '\n/mod — жалобы и тикеты'
         if message.from_user.id == settings.admin_id:
             text += '\n/admin — управление игрой'
-        await message.answer(text)
+        await _answer(message, text)
 
     @router.message(Command('id'))
     async def identity(message):
-        await message.answer(str(message.from_user.id))
+        await _answer(message, str(message.from_user.id))
 
     @router.message(Command('stats'))
     async def stats(message):
-        await message.answer(f'Участников в игре: {store.count()}')
+        await _answer(message, f'Участников в игре: {store.count()}')
 
     @router.message(Command('support'))
     async def support_command(message):
@@ -311,11 +325,11 @@ def make_router(store, settings, bot_username, lock=None):
         rows.append([('👥 Модераторы', 'admin:mods:0')])
         rows.append([('🎫 Жалобы и тикеты', 'mod:list:o:0')])
         rows.append([('🚫 Исключить участника', 'admin:ban')])
-        await message.answer(f'Участников: {store.count()}\nСтатус: {status}\nТокен регистрации: {settings.invite_code}\n{link}', reply_markup=keyboard(rows))
+        await _answer(message, f'Участников: {store.count()}\nСтатус: {status}\nТокен регистрации: {settings.invite_code}\n{link}', reply_markup=keyboard(rows))
 
     async def results_screen(message, page=0):
         if not store.game()['ended_at']:
-            await message.answer('Игра ещё не завершена.')
+            await _answer(message, 'Игра ещё не завершена.')
             return
         total, received = store.db.execute('SELECT COUNT(*), COUNT(received_at) FROM assignments').fetchone()
         missing = total - received
@@ -338,7 +352,7 @@ def make_router(store, settings, bot_username, lock=None):
             nav.append(('➡️', f'admin:results:{page+1}'))
         rows = [nav] if nav else []
         rows.append([('↩️ В меню', 'menu')])
-        await message.answer(text, reply_markup=keyboard(rows))
+        await _answer(message, text, reply_markup=keyboard(rows))
 
     async def moderators_screen(message, page=0):
         count = store.db.execute('SELECT COUNT(*) FROM moderators').fetchone()[0]
@@ -356,10 +370,10 @@ def make_router(store, settings, bot_username, lock=None):
             rows.append(nav)
         rows.extend([[('➕ Выдать права', 'admin:mods:add')], [('↩️ В меню', 'menu')]])
         text = 'Модераторы:\n' + ('\n'.join(str(row['user_id']) for row in mods) if mods else 'Нет модераторов')
-        await message.answer(text, reply_markup=keyboard(rows))
+        await _answer(message, text, reply_markup=keyboard(rows))
 
     async def support_screen(message):
-        await message.answer('Выбери тип обращения. Не указывай имена, ники и контакты, если нужна анонимность.',
+        await _answer(message, 'Выбери тип обращения. Не указывай имена, ники и контакты, если нужна анонимность.',
             reply_markup=keyboard([[('✉️ Обращение', 'support:request')],
                                    [('🚩 Жалоба на участника', 'support:complaint')],
                                    [('💬 Сообщения модерации', 'tk:list:0')], [('↩️ В меню', 'menu')]]))
@@ -384,7 +398,7 @@ def make_router(store, settings, bot_username, lock=None):
         if nav:
             buttons.append(nav)
         buttons.append([('↩️ В меню', 'menu')])
-        await message.answer('Тикеты' if rows else 'Тикетов нет', reply_markup=keyboard(buttons))
+        await _answer(message, 'Тикеты' if rows else 'Тикетов нет', reply_markup=keyboard(buttons))
 
     async def staff_view(message, ticket, user_id):
         label = 'Обращение' if ticket['kind'] == 'request' else 'Жалоба'
@@ -398,7 +412,7 @@ def make_router(store, settings, bot_username, lock=None):
         if user_id == settings.admin_id and ticket['kind'] == 'complaint':
             rows.append([('🚫 Исключить участника', f"admin:ban:t:{ticket['id']}")])
         rows.append([('↩️ К тикетам', 'mod:list:o:0')])
-        await message.answer(f"Тикет №{ticket['id']}\n{label}\n{state}\n\n{ticket['reason']}",
+        await _answer(message, f"Тикет №{ticket['id']}\n{label}\n{state}\n\n{ticket['reason']}",
                              reply_markup=keyboard(rows))
 
     def subject_ticket(token, user):
@@ -424,7 +438,7 @@ def make_router(store, settings, bot_username, lock=None):
         if nav:
             rows.append(nav)
         rows.append([('↩️ В меню', 'menu')])
-        await message.answer('Сообщения модерации' if tickets else 'Диалогов нет', reply_markup=keyboard(rows))
+        await _answer(message, 'Сообщения модерации' if tickets else 'Диалогов нет', reply_markup=keyboard(rows))
 
     async def subject_view(message, ticket):
         token = ticket['subject_token']
@@ -434,7 +448,7 @@ def make_router(store, settings, bot_username, lock=None):
         if not ticket['closed_at']:
             rows.append([('Ответить модерации', f'tk:r:{token}')])
         rows.append([('↩️ К диалогам', 'tk:list:0')])
-        await message.answer(text, reply_markup=keyboard(rows))
+        await _answer(message, text, reply_markup=keyboard(rows))
 
     async def history_screen(message, ticket, page, staff):
         if page < 0:
@@ -454,12 +468,12 @@ def make_router(store, settings, bot_username, lock=None):
             nav.append(('Старее', base + encode(page + 1)))
         rows = [nav] if nav else []
         rows.append([('↩️ Назад', f"mod:view:{ticket['id']}" if staff else f"tk:v:{ticket['subject_token']}")])
-        await message.answer(text, reply_markup=keyboard(rows))
+        await _answer(message, text, reply_markup=keyboard(rows))
 
     async def ban_reason_screen(message, admin_id, person, label):
         forms[admin_id] = {'stage': 'ban_reason', 'target_id': person['user_id'], 'label': label,
                            'round_id': store.game()['round_id']}
-        await message.answer(f'Исключить {label}? Выбери причину.', reply_markup=keyboard([
+        await _answer(message, f'Исключить {label}? Выбери причину.', reply_markup=keyboard([
             [('Не может получить или вручить подарок', 'admin:ban:reason:unavailable')],
             [('Нарушение правил', 'admin:ban:reason:rules')], [('↩️ В меню', 'menu')]]))
 
@@ -467,7 +481,7 @@ def make_router(store, settings, bot_username, lock=None):
         form = forms[user]
         if store.game()['drawn_at'] is not None:
             forms.pop(user, None)
-            await message.answer('Регистрация и редактирование закрыты.')
+            await _answer(message, 'Регистрация и редактирование закрыты.')
             return
         if form['stage'] == 'wishes':
             form['wishes'] = value
@@ -476,15 +490,15 @@ def make_router(store, settings, bot_username, lock=None):
             return
         username = message.from_user.username
         if not username:
-            await message.answer('Установи @username в Telegram и вернись к этому шагу.')
+            await _answer(message, 'Установи @username в Telegram и вернись к этому шагу.')
             await field(message, form)
             return
         if store.save_profile(user, username, form['wishes'], value):
             forms.pop(user, None)
-            await message.answer('Анкета сохранена.')
+            await _answer(message, 'Анкета сохранена.')
         else:
             forms.pop(user, None)
-            await message.answer('Регистрация и редактирование закрыты.')
+            await _answer(message, 'Регистрация и редактирование закрыты.')
 
     @router.callback_query()
     async def callback(query):
@@ -495,7 +509,7 @@ def make_router(store, settings, bot_username, lock=None):
         except (AttributeError, ValueError):
             return
         if round_hex != f"{store.game()['round_id']:x}":
-            await query.message.answer('Эта кнопка относится к прошлой игре. Открой /start.')
+            await _answer(query.message, 'Эта кнопка относится к прошлой игре. Открой /start.')
             return
         if key == 'menu':
             await menu(query.message, user)
@@ -505,7 +519,7 @@ def make_router(store, settings, bot_username, lock=None):
         elif key == 'support:request':
             forms[user] = {'stage': 'ticket_new', 'kind': 'request', 'subject_id': user,
                            'round_id': store.game()['round_id']}
-            await query.message.answer('Напиши обращение до 1000 символов. Не указывай имена, ники и контакты.',
+            await _answer(query.message, 'Напиши обращение до 1000 символов. Не указывай имена, ники и контакты.',
                                        reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
         elif key == 'support:complaint':
             forms.pop(user, None)
@@ -515,13 +529,13 @@ def make_router(store, settings, bot_username, lock=None):
             if store.db.execute('SELECT 1 FROM assignments WHERE santa_id=?', (user,)).fetchone():
                 rows.append([('На моего получателя', 'support:complaint:recipient')])
             rows.extend([[('На другого участника', 'support:complaint:other')], [('↩️ В меню', 'menu')]])
-            await query.message.answer('На кого жалоба?', reply_markup=keyboard(rows))
+            await _answer(query.message, 'На кого жалоба?', reply_markup=keyboard(rows))
         elif key.startswith('support:complaint:'):
             role = key.removeprefix('support:complaint:')
             forms.pop(user, None)
             if role == 'other':
                 forms[user] = {'stage': 'complaint_lookup', 'round_id': store.game()['round_id']}
-                await query.message.answer('Пришли точный @username участника.',
+                await _answer(query.message, 'Пришли точный @username участника.',
                                            reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
                 return
             if role not in ('santa', 'recipient'):
@@ -529,12 +543,12 @@ def make_router(store, settings, bot_username, lock=None):
             column = 'recipient_id' if role == 'santa' else 'santa_id'
             edge = store.db.execute(f'SELECT * FROM assignments WHERE {column}=?', (user,)).fetchone()
             if edge is None:
-                await query.message.answer('Назначения нет. Выбери адресата заново или отправь обращение.')
+                await _answer(query.message, 'Назначения нет. Выбери адресата заново или отправь обращение.')
                 return
             subject = edge['santa_id'] if role == 'santa' else edge['recipient_id']
             forms[user] = {'stage': 'ticket_new', 'kind': 'complaint', 'subject_id': subject,
                            'edge_id': edge['id'], 'role': role, 'round_id': store.game()['round_id']}
-            await query.message.answer('Напиши жалобу до 1000 символов. Не указывай имена, ники и контакты.',
+            await _answer(query.message, 'Напиши жалобу до 1000 символов. Не указывай имена, ники и контакты.',
                                        reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
         elif key.startswith('mod:'):
             forms.pop(user, None)
@@ -550,7 +564,7 @@ def make_router(store, settings, bot_username, lock=None):
                     return
                 ticket = store.db.execute('SELECT * FROM tickets WHERE id=?', (ticket_id,)).fetchone()
                 if ticket is None:
-                    await query.message.answer('Тикет не найден.')
+                    await _answer(query.message, 'Тикет не найден.')
                     return
                 action = parts[1]
                 if action == 'view' and len(parts) == 3:
@@ -560,7 +574,7 @@ def make_router(store, settings, bot_username, lock=None):
                 elif action == 'reply' and len(parts) == 3 and not ticket['closed_at']:
                     forms[user] = {'stage': 'ticket_reply', 'side': 'staff', 'ticket_id': ticket_id,
                                    'round_id': store.game()['round_id']}
-                    await query.message.answer('Напиши ответ до 1000 символов. Не указывай идентифицирующие данные.',
+                    await _answer(query.message, 'Напиши ответ до 1000 символов. Не указывай идентифицирующие данные.',
                                                reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
                 elif action in ('close', 'open') and len(parts) == 3:
                     closed = datetime.now(timezone.utc).isoformat() if action == 'close' else None
@@ -588,7 +602,7 @@ def make_router(store, settings, bot_username, lock=None):
                 elif parts[1] == 'r' and len(parts) == 3 and not ticket['closed_at']:
                     forms[user] = {'stage': 'ticket_reply', 'side': 'subject', 'ticket_id': ticket['id'],
                                    'round_id': store.game()['round_id']}
-                    await query.message.answer('Напиши ответ до 1000 символов. Не указывай идентифицирующие данные.',
+                    await _answer(query.message, 'Напиши ответ до 1000 символов. Не указывай идентифицирующие данные.',
                                                reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
             except (ValueError, IndexError, OverflowError):
                 return
@@ -602,7 +616,7 @@ def make_router(store, settings, bot_username, lock=None):
             ticket = store.db.execute("SELECT * FROM tickets WHERE id=? AND kind='complaint'", (ticket_id,)).fetchone()
             person = store.participant(ticket['subject_id']) if ticket else None
             if not person or person['blocked_at'] is not None:
-                await query.message.answer('Исключение недоступно или участник не найден.')
+                await _answer(query.message, 'Исключение недоступно или участник не найден.')
                 return
             await ban_reason_screen(query.message, user, person, f'адресата тикета №{ticket_id}')
         elif key == 'admin:menu' and user == settings.admin_id:
@@ -610,7 +624,7 @@ def make_router(store, settings, bot_username, lock=None):
             await admin_menu(query.message)
         elif key == 'admin:reset' and user == settings.admin_id:
             forms.pop(user, None)
-            sent = await query.message.answer('Удалить все анкеты, назначения, статусы, исключения, тикеты с перепиской и итоги? Права модераторов сохранятся. Старая ссылка и кнопки перестанут работать. Отменить нельзя.',
+            sent = await _answer(query.message, 'Удалить все анкеты, назначения, статусы, исключения, тикеты с перепиской и итоги? Права модераторов сохранятся. Старая ссылка и кнопки перестанут работать. Отменить нельзя.',
                 reply_markup=keyboard([[('🧹 Да, сбросить всё', 'admin:reset:confirm')], [('↩️ В меню', 'menu')]]))
             forms[user] = {'stage': 'reset_confirm', 'message_id': sent.message_id, 'round_id': store.game()['round_id']}
         elif key == 'admin:reset:confirm' and user == settings.admin_id:
@@ -625,16 +639,16 @@ def make_router(store, settings, bot_username, lock=None):
                 await admin_menu(query.message)
             else:
                 forms.pop(user, None)
-                await query.message.answer('Эта кнопка относится к прошлой игре. Открой /start.')
+                await _answer(query.message, 'Эта кнопка относится к прошлой игре. Открой /start.')
         elif key == 'admin:finish' and user == settings.admin_id:
             forms.pop(user, None)
             game = store.game()
             if not game['drawn_at']:
-                await query.message.answer('Сначала проведи жеребьёвку')
+                await _answer(query.message, 'Сначала проведи жеребьёвку')
             elif game['ended_at']:
                 await results_screen(query.message)
             else:
-                sent = await query.message.answer('Завершить игру? После этого участники больше не смогут подтвердить получение подарка.',
+                sent = await _answer(query.message, 'Завершить игру? После этого участники больше не смогут подтвердить получение подарка.',
                     reply_markup=keyboard([[('✅ Завершить', 'admin:finish:confirm')], [('↩️ В меню', 'menu')]]))
                 forms[user] = {'stage': 'finish_confirm', 'message_id': sent.message_id, 'round_id': game['round_id']}
         elif key == 'admin:finish:confirm' and user == settings.admin_id:
@@ -656,7 +670,7 @@ def make_router(store, settings, bot_username, lock=None):
             await results_screen(query.message, page)
         elif key == 'admin:mods:add' and user == settings.admin_id:
             forms[user] = {'stage': 'mod_add', 'round_id': store.game()['round_id']}
-            await query.message.answer('Пришли числовой ID из /id.',
+            await _answer(query.message, 'Пришли числовой ID из /id.',
                                        reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
         elif key.startswith('admin:mods:revoke:') and user == settings.admin_id:
             try:
@@ -667,7 +681,7 @@ def make_router(store, settings, bot_username, lock=None):
                     'SELECT 1 FROM moderators WHERE user_id=?', (target,)).fetchone():
                 await moderators_screen(query.message)
                 return
-            sent = await query.message.answer(f'Отозвать права у {target}?', reply_markup=keyboard([
+            sent = await _answer(query.message, f'Отозвать права у {target}?', reply_markup=keyboard([
                 [('✅ Да, отозвать', 'admin:mods:confirm')], [('↩️ В меню', 'menu')]]))
             forms[user] = {'stage': 'mod_revoke', 'target_id': target,
                            'message_id': sent.message_id, 'round_id': store.game()['round_id']}
@@ -690,7 +704,7 @@ def make_router(store, settings, bot_username, lock=None):
             game = store.game()
             forms.pop(user, None)
             forms[user] = {'stage': 'ban_lookup', 'round_id': game['round_id']}
-            await query.message.answer('Пришли числовой Telegram ID из /id или точный @username участника.',
+            await _answer(query.message, 'Пришли числовой Telegram ID из /id или точный @username участника.',
                                        reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
         elif key.startswith('admin:ban:reason:') and user == settings.admin_id:
             form = forms.get(user, {})
@@ -698,7 +712,7 @@ def make_router(store, settings, bot_username, lock=None):
             if form.get('stage') != 'ban_reason' or reason not in ('unavailable', 'rules'):
                 return
             label = form['label']
-            sent = await query.message.answer(f'Исключить {label}? Отменить нельзя.', reply_markup=keyboard([
+            sent = await _answer(query.message, f'Исключить {label}? Отменить нельзя.', reply_markup=keyboard([
                 [('🚫 Да, исключить', 'admin:ban:confirm')], [('↩️ В меню', 'menu')]]))
             form.update(stage='ban_confirm', reason=reason, message_id=sent.message_id)
         elif key == 'admin:ban:confirm' and user == settings.admin_id:
@@ -709,18 +723,18 @@ def make_router(store, settings, bot_username, lock=None):
             async with lock:
                 changed = store.exclude(form['target_id'], form['reason'], form['round_id'],
                                         datetime.now(timezone.utc))
-            await query.message.answer('Участник исключён.' if changed else 'Исключение недоступно или участник не найден.')
+            await _answer(query.message, 'Участник исключён.' if changed else 'Исключение недоступно или участник не найден.')
         elif key == 'admin:draw' and user == settings.admin_id:
             forms.pop(user, None)
             game = store.game()
             if game['ended_at']:
-                await query.message.answer('Игра завершена. Для новой игры сначала сбрось текущую.')
+                await _answer(query.message, 'Игра завершена. Для новой игры сначала сбрось текущую.')
             elif game['drawn_at']:
-                await query.message.answer('Жеребьёвка уже состоялась')
+                await _answer(query.message, 'Жеребьёвка уже состоялась')
             elif store.count() < 2:
-                await query.message.answer('Для одного круга нужны минимум 2 участника')
+                await _answer(query.message, 'Для одного круга нужны минимум 2 участника')
             else:
-                sent = await query.message.answer('Запустить жеребьёвку?', reply_markup=keyboard([
+                sent = await _answer(query.message, 'Запустить жеребьёвку?', reply_markup=keyboard([
                     [('🎲 Да, запустить', 'admin:draw:confirm')], [('↩️ В меню', 'menu')]]))
                 forms[user] = {'stage': 'draw_confirm', 'message_id': sent.message_id}
         elif key == 'admin:draw:confirm' and user == settings.admin_id:
@@ -730,10 +744,10 @@ def make_router(store, settings, bot_username, lock=None):
             forms.pop(user, None)
             async with lock:
                 if round_hex != f"{store.game()['round_id']:x}":
-                    await query.message.answer('Эта кнопка относится к прошлой игре. Открой /start.')
+                    await _answer(query.message, 'Эта кнопка относится к прошлой игре. Открой /start.')
                     return
                 result = store.draw(datetime.now(timezone.utc))
-            await query.message.answer({'ok': 'Жеребьёвка проведена.', 'too_few': 'Для одного круга нужны минимум 2 участника',
+            await _answer(query.message, {'ok': 'Жеребьёвка проведена.', 'too_few': 'Для одного круга нужны минимум 2 участника',
                                         'drawn': 'Жеребьёвка уже состоялась',
                                         'ended': 'Игра завершена. Для новой игры сначала сбрось текущую.'}[result])
         elif key == 'recipient':
@@ -741,14 +755,14 @@ def make_router(store, settings, bot_username, lock=None):
             row = store.db.execute('SELECT id FROM assignments WHERE santa_id=?', (user,)).fetchone()
             card = recipient_card(store, row['id'], user) if row else None
             if card:
-                await query.message.answer(card[0], reply_markup=card[1])
+                await _answer(query.message, card[0], reply_markup=card[1])
             else:
-                await query.message.answer('Назначения нет')
+                await _answer(query.message, 'Назначения нет')
         elif key == 'incoming':
             forms.pop(user, None)
             row = store.db.execute('SELECT id FROM assignments WHERE recipient_id=?', (user,)).fetchone()
             card = incoming_card(store, row['id'], user) if row else None
-            await query.message.answer(card[0] if card else 'Назначения нет',
+            await _answer(query.message, card[0] if card else 'Назначения нет',
                                        reply_markup=card[1] if card else None)
         elif key.startswith('gift:'):
             parts = key.split(':')
@@ -774,14 +788,14 @@ def make_router(store, settings, bot_username, lock=None):
                 edge = store.db.execute('SELECT * FROM assignments WHERE id=?', (edge_id,)).fetchone()
                 if (edge and edge['santa_id'] == user and edge['ready'] and not edge['revealed']
                         and edge['revision'] == revision and chat_target(store, edge_id, 'recipient', user)):
-                    sent = await query.message.answer('Получатель увидит твой @ник. Отменить раскрытие нельзя.',
+                    sent = await _answer(query.message, 'Получатель увидит твой @ник. Отменить раскрытие нельзя.',
                         reply_markup=keyboard([[('✅ Да, раскрыть', f'gift:confirm:{edge_id:x}:{revision:x}')],
                                                [('↩️ В меню', 'menu')]]))
                     forms[user] = {'stage': 'reveal_confirm', 'message_id': sent.message_id,
                                    'edge_id': edge_id, 'revision': revision}
                 else:
                     card = recipient_card(store, edge_id, user)
-                    await query.message.answer(card[0] if card else 'Назначения нет',
+                    await _answer(query.message, card[0] if card else 'Назначения нет',
                                                reply_markup=card[1] if card else None)
                 return
             if action == 'confirm':
@@ -793,11 +807,11 @@ def make_router(store, settings, bot_username, lock=None):
             forms.pop(user, None)
             changed = store.gift_action(action, edge_id, user, revision, datetime.now(timezone.utc))
             if action == 'received' and changed:
-                await query.message.answer('✅ Получение подарка подтверждено.')
+                await _answer(query.message, '✅ Получение подарка подтверждено.')
             else:
                 card = (incoming_card(store, edge_id, user) if action == 'received'
                         else recipient_card(store, edge_id, user))
-                await query.message.answer(card[0] if card else 'Назначения нет',
+                await _answer(query.message, card[0] if card else 'Назначения нет',
                                            reply_markup=card[1] if card else None)
         elif key.startswith('chat:'):
             forms.pop(user, None)
@@ -810,43 +824,43 @@ def make_router(store, settings, bot_username, lock=None):
             except (ValueError, IndexError):
                 return
             if chat_target(store, edge_id, role, user) is None:
-                await query.message.answer('Назначения нет или игра завершена.')
+                await _answer(query.message, 'Назначения нет или игра завершена.')
                 return
             forms[user] = {'stage': 'chat', 'edge_id': edge_id, 'role': role,
                            'round_id': store.game()['round_id']}
             target = 'получателю' if role == 'recipient' else 'твоему Санте'
-            await query.message.answer(f'Напиши сообщение {target}. Не вставляй имя или контакты, если нужна анонимность.',
+            await _answer(query.message, f'Напиши сообщение {target}. Не вставляй имя или контакты, если нужна анонимность.',
                                        reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
         elif key == 'stats':
             forms.pop(user, None)
-            await query.message.answer(f'Участников в игре: {store.count()}')
+            await _answer(query.message, f'Участников в игре: {store.count()}')
         elif key == 'rules':
             forms.pop(user, None)
-            await query.message.answer(GIFT_BUDGET + '\n\nУчитывай пожелания и не дари то, что есть в стоп-листе. Не пиши получателю напрямую: для общения и передачи подарка пользуйся ботом.')
+            await _answer(query.message, GIFT_BUDGET + '\n\nУчитывай пожелания и не дари то, что есть в стоп-листе. Не пиши получателю напрямую: для общения и передачи подарка пользуйся ботом.')
         elif (key == 'reg:accept' or key.startswith('reg:skip:')) and store.game()['drawn_at'] is not None:
             forms.pop(user, None)
-            await query.message.answer('Регистрация и редактирование закрыты.')
+            await _answer(query.message, 'Регистрация и редактирование закрыты.')
         elif key in ('reg:join', 'reg:edit'):
             participant = store.participant(user)
             if store.game()['drawn_at'] is not None:
                 forms.pop(user, None)
-                await query.message.answer('Регистрация и редактирование закрыты.')
+                await _answer(query.message, 'Регистрация и редактирование закрыты.')
             elif participant and participant['blocked_at'] is not None:
                 forms.pop(user, None)
-                await query.message.answer('Ты больше не участвуешь в игре.')
+                await _answer(query.message, 'Ты больше не участвуешь в игре.')
             elif key == 'reg:edit' and participant:
                 forms[user] = {'stage': 'wishes'}
                 await field(query.message, forms[user])
             elif key == 'reg:join' and participant is None:
                 forms[user] = {'stage': 'reg_token', 'round_id': store.game()['round_id']}
-                await query.message.answer('Введи токен регистрации, который выдал организатор.',
+                await _answer(query.message, 'Введи токен регистрации, который выдал организатор.',
                                            reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
             else:
                 await menu(query.message, user)
         elif key == 'reg:accept' and forms.get(user, {}).get('stage') == 'consent' and forms[user].get('message_id') == query.message.message_id:
             if store.game()['drawn_at'] is not None:
                 forms.pop(user, None)
-                await query.message.answer('Регистрация и редактирование закрыты.')
+                await _answer(query.message, 'Регистрация и редактирование закрыты.')
             else:
                 forms[user] = {'stage': 'wishes'}
                 await field(query.message, forms[user])
@@ -859,19 +873,19 @@ def make_router(store, settings, bot_username, lock=None):
         form = forms[user]
         if store.game()['drawn_at'] is not None:
             forms.pop(user, None)
-            await query.message.answer('Регистрация и редактирование закрыты.')
+            await _answer(query.message, 'Регистрация и редактирование закрыты.')
             return
         if form['stage'] == 'wishes':
             form['wishes'] = ''
             form['stage'] = 'exclusions'
             await field(query.message, form)
         elif not query.from_user.username:
-            await query.message.answer('Установи @username в Telegram и вернись к этому шагу.')
+            await _answer(query.message, 'Установи @username в Telegram и вернись к этому шагу.')
             await field(query.message, form)
         else:
             saved = store.save_profile(user, query.from_user.username, form['wishes'], '')
             forms.pop(user, None)
-            await query.message.answer('Анкета сохранена.' if saved else 'Регистрация и редактирование закрыты.')
+            await _answer(query.message, 'Анкета сохранена.' if saved else 'Регистрация и редактирование закрыты.')
 
     @router.message()
     async def input_text(message):
@@ -884,34 +898,34 @@ def make_router(store, settings, bot_username, lock=None):
             participant = store.participant(user)
             if game['round_id'] != form['round_id'] or game['drawn_at'] is not None:
                 forms.pop(user, None)
-                await message.answer('Регистрация закрыта или игра изменилась. Открой /start.')
+                await _answer(message, 'Регистрация закрыта или игра изменилась. Открой /start.')
             elif participant is not None:
                 await menu(message, user)
             elif not hmac.compare_digest((message.text or '').strip().encode(), settings.invite_code.encode()):
-                await message.answer('Неверный токен. Попробуй ещё раз или попроси актуальный токен у организатора.')
+                await _answer(message, 'Неверный токен. Попробуй ещё раз или попроси актуальный токен у организатора.')
             else:
                 await registration_consent(message, user)
             return
         if form.get('stage') == 'complaint_lookup':
             if form['round_id'] != store.game()['round_id']:
                 forms.pop(user, None)
-                await message.answer('Игра изменилась. Выбери адресата заново.')
+                await _answer(message, 'Игра изменилась. Выбери адресата заново.')
                 return
             text = (message.text or '').strip()
             matches = (store.db.execute('SELECT * FROM participants WHERE username=? COLLATE NOCASE',
                                         (text[1:],)).fetchall() if text.startswith('@') else [])
             if len(matches) != 1 or matches[0]['user_id'] == user:
-                await message.answer('Проверь ник, выбери адресата заново или отправь обращение.')
+                await _answer(message, 'Проверь ник, выбери адресата заново или отправь обращение.')
                 return
             forms[user] = {'stage': 'ticket_new', 'kind': 'complaint',
                            'subject_id': matches[0]['user_id'], 'round_id': form['round_id']}
-            await message.answer('Напиши жалобу до 1000 символов. Не указывай имена, ники и контакты.',
+            await _answer(message, 'Напиши жалобу до 1000 символов. Не указывай имена, ники и контакты.',
                                  reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
             return
         if form.get('stage') in ('ticket_new', 'ticket_reply'):
             if form['round_id'] != store.game()['round_id']:
                 forms.pop(user, None)
-                await message.answer('Игра изменилась. Открой поддержку заново.')
+                await _answer(message, 'Игра изменилась. Открой поддержку заново.')
                 return
             if form['stage'] == 'ticket_reply':
                 ticket = store.db.execute('SELECT * FROM tickets WHERE id=?', (form['ticket_id'],)).fetchone()
@@ -920,11 +934,11 @@ def make_router(store, settings, bot_username, lock=None):
                               subject_ticket(ticket['subject_token'], user) is not None))
                 if not permitted:
                     forms.pop(user, None)
-                    await message.answer('Диалог закрыт или доступ недоступен.')
+                    await _answer(message, 'Диалог закрыт или доступ недоступен.')
                     return
             text = (message.text or '').strip()
             if not text or len(text) > 1000 or message.forward_origin is not None:
-                await message.answer('Отправь непересланный текст длиной до 1000 символов, без вложений.')
+                await _answer(message, 'Отправь непересланный текст длиной до 1000 символов, без вложений.')
                 return
             now = datetime.now(timezone.utc)
             if form['stage'] == 'ticket_new':
@@ -937,7 +951,7 @@ def make_router(store, settings, bot_username, lock=None):
                 answer = ('Ответ сохранён и поставлен на доставку.' if form['side'] == 'staff'
                           else 'Ответ сохранён.') if saved else 'Диалог закрыт или доступ недоступен.'
             forms.pop(user, None)
-            await message.answer(answer)
+            await _answer(message, answer)
             return
         if form.get('stage') == 'mod_add':
             if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
@@ -945,11 +959,11 @@ def make_router(store, settings, bot_username, lock=None):
                 return
             text = (message.text or '').strip()
             if not text.isascii() or not text.isdecimal() or len(text) > 16 or not (1 <= int(text) < 2**52):
-                await message.answer('Пришли числовой ID от 1 до 4503599627370495.')
+                await _answer(message, 'Пришли числовой ID от 1 до 4503599627370495.')
                 return
             target = int(text)
             if target == settings.admin_id:
-                await message.answer('Администратору не нужно выдавать права модератора.')
+                await _answer(message, 'Администратору не нужно выдавать права модератора.')
                 return
             store.db.execute('INSERT OR IGNORE INTO moderators(user_id) VALUES (?)', (target,))
             store.db.commit()
@@ -967,9 +981,9 @@ def make_router(store, settings, bot_username, lock=None):
                 username = text[1:] if text.startswith('@') else text
                 rows = store.db.execute('SELECT * FROM participants WHERE username=? COLLATE NOCASE', (username,)).fetchall()
             if len(rows) > 1:
-                await message.answer('Несколько участников с таким ником. Пришли числовой ID.')
+                await _answer(message, 'Несколько участников с таким ником. Пришли числовой ID.')
             elif not rows or rows[0]['blocked_at'] is not None:
-                await message.answer('Участник не найден')
+                await _answer(message, 'Участник не найден')
             else:
                 await ban_reason_screen(message, user, rows[0], '@' + rows[0]['username'])
             return
@@ -977,11 +991,11 @@ def make_router(store, settings, bot_username, lock=None):
             target = chat_target(store, form['edge_id'], form['role'], user)
             if target is None or form['round_id'] != store.game()['round_id']:
                 forms.pop(user, None)
-                await message.answer('Назначения нет или игра завершена.')
+                await _answer(message, 'Назначения нет или игра завершена.')
                 return
             text = (message.text or '').strip()
             if not text or len(text) > 1500 or message.forward_origin is not None:
-                await message.answer('Отправь непересланный текст длиной до 1500 символов, без вложений.')
+                await _answer(message, 'Отправь непересланный текст длиной до 1500 символов, без вложений.')
                 return
             role = form['role']
             title = '🎅 Сообщение от твоего Санты' if role == 'recipient' else '🎁 Сообщение от твоего получателя'
@@ -989,18 +1003,18 @@ def make_router(store, settings, bot_username, lock=None):
             try:
                 await message.bot.send_message(target, title + '\n\n' + text, parse_mode=None,
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
-                    reply_markup=keyboard([[('💬 Ответить', f"chat:{reverse}:{form['edge_id']:x}")]]))
+                    reply_markup=_with_menu(store, keyboard([[('💬 Ответить', f"chat:{reverse}:{form['edge_id']:x}")]])))
             except TelegramAPIError:
-                await message.answer('Не удалось отправить сообщение. Попробуй ещё раз.')
+                await _answer(message, 'Не удалось отправить сообщение. Попробуй ещё раз.')
                 return
             forms.pop(user, None)
-            await message.answer('Сообщение отправлено')
+            await _answer(message, 'Сообщение отправлено')
             return
         if form.get('stage') not in ('wishes', 'exclusions'):
             return
         text = (message.text or '').strip()
         if not text or len(text) > 800:
-            await message.answer('Введи непустой текст длиной до 800 символов или выбери пропуск.')
+            await _answer(message, 'Введи непустой текст длиной до 800 символов или выбери пропуск.')
             await field(message, form)
             return
         await advance(message, user, text)
