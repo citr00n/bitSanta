@@ -8,10 +8,10 @@ from types import SimpleNamespace
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
-from aiogram.methods import AnswerCallbackQuery, SendMessage
-from aiogram.types import Update, Message, Chat, User, CallbackQuery, Contact, MessageOriginHiddenUser
+from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
+from aiogram.types import Update, Message, Chat, User, CallbackQuery, Contact, MessageOriginHiddenUser, PhotoSize
 
-from bitsanta.bot import make_router, GIFT_BUDGET, process_cycle
+from bitsanta.bot import ANONYMITY_REMINDER, make_router, GIFT_BUDGET, process_cycle
 from bitsanta.store import GameStore
 
 
@@ -28,11 +28,15 @@ class Session(BaseSession):
         self.sent.append(method)
         if isinstance(method, AnswerCallbackQuery):
             return True
-        if isinstance(method, SendMessage) and method.chat_id == self.fail_target:
+        if isinstance(method, (SendMessage, SendPhoto)) and method.chat_id == self.fail_target:
             raise TelegramNetworkError(method=method, message='offline')
         if isinstance(method, SendMessage):
             return Message(message_id=len(self.sent), date=datetime.now(timezone.utc),
                            chat=Chat(id=method.chat_id, type='private'), text=method.text)
+        if isinstance(method, SendPhoto):
+            photo = PhotoSize(file_id=str(method.photo), file_unique_id='test', width=1, height=1)
+            return Message(message_id=len(self.sent), date=datetime.now(timezone.utc),
+                           chat=Chat(id=method.chat_id, type='private'), photo=[photo])
         raise AssertionError(type(method))
 
     async def stream_content(self, *args, **kwargs):
@@ -65,6 +69,308 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         msg = Message(message_id=message_id or len(self.session.sent), date=datetime.now(timezone.utc), chat=Chat(id=user_id, type='private'), text='screen')
         query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
+
+    async def test_moderator_ban_request_by_username_and_admin_approval(self):
+        self.store.save_profile(10, 'target10', '', '')
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (2)')
+        self.store.db.commit()
+        await self.send('/mod', user_id=2)
+        callbacks = [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertIn('1:mod:ban', callbacks)
+        await self.click('1:mod:ban', user_id=2)
+        await self.send('@TARGET10', user_id=2)
+        self.assertIn('@target10', self.session.sent[-1].text)
+        await self.click('1:mod:ban:reason:rules', user_id=2)
+        confirmation = len(self.session.sent)
+        await self.click('1:mod:ban:confirm', user_id=2, message_id=confirmation + 1)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ban_requests').fetchone()[0], 0)
+        await self.click('1:mod:ban:confirm', user_id=2, message_id=confirmation)
+        self.assertIn('администратору', self.session.sent[-1].text)
+        request = self.store.db.execute('SELECT * FROM ban_requests').fetchone()
+        self.assertEqual((request['target_id'], request['reason'], request['ticket_id']), (10, 'rules', None))
+        self.assertIsNone(self.store.participant(10)['blocked_at'])
+        await self.click('1:mod:ban', user_id=2)
+        await self.send('10', user_id=2)
+        await self.click('1:mod:ban:reason:rules', user_id=2)
+        await self.click('1:mod:ban:confirm', user_id=2)
+        self.assertIn('уже ожидает', self.session.sent[-1].text)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='ban_request'").fetchone()[0], 1)
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc) + timedelta(seconds=1))
+        notifications = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(notifications[0].chat_id, 1)
+        self.assertIn('@target10', notifications[0].text)
+        self.assertIn('нарушение правил', notifications[0].text)
+        await self.click(f"1:admin:ban:req:{request['id']}", user_id=2)
+        self.assertIsNone(self.store.participant(10)['blocked_at'])
+        await self.click(f"1:admin:ban:req:{request['id']}", user_id=1)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        await self.click('1:admin:ban:confirm', user_id=1)
+        self.assertIsNotNone(self.store.participant(10)['blocked_at'])
+        self.assertEqual(self.store.db.execute('SELECT resolution FROM ban_requests').fetchone()[0], 'approved')
+        await self.click(f"1:admin:ban:reject:{request['id']}", user_id=1)
+        self.assertIn('уже рассмотрен', self.session.sent[-1].text)
+
+    async def test_complaint_ban_request_is_anonymous_and_can_be_rejected(self):
+        for user in (10, 11):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (2)')
+        self.store.db.commit()
+        await self.click('1:support:complaint:other', user_id=10)
+        await self.send('@user11', user_id=10)
+        await self.send('Приватная причина жалобы', user_id=10)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        await self.click(f"1:mod:view:{ticket['id']}", user_id=2)
+        callbacks = [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertIn(f"1:mod:ban:t:{ticket['id']}", callbacks)
+        await self.click(f"1:mod:ban:t:{ticket['id']}", user_id=2)
+        self.assertNotIn('@user11', self.session.sent[-1].text)
+        await self.click('1:mod:ban:reason:unavailable', user_id=2)
+        await self.click('1:mod:ban:confirm', user_id=2)
+        request = self.store.db.execute('SELECT * FROM ban_requests').fetchone()
+        self.assertEqual((request['ticket_id'], request['target_id']), (ticket['id'], 11))
+        await self.send('/admin', user_id=1)
+        callbacks = [(b.text, b.callback_data) for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertIn(('🚫 Запросы на исключение (1)', '1:admin:ban:requests:0'), callbacks)
+        await self.click('1:admin:ban:requests:0', user_id=1)
+        self.assertNotIn('@user11', str(self.session.sent[-1].reply_markup))
+        await self.click(f"1:admin:ban:show:{request['id']}", user_id=1)
+        self.assertNotIn('@user11', self.session.sent[-1].text)
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc) + timedelta(seconds=1))
+        notification = next(m for m in self.session.sent[before:] if isinstance(m, SendMessage))
+        self.assertEqual(notification.chat_id, 1)
+        self.assertIn(f"жалобе №{ticket['id']}", notification.text)
+        self.assertNotIn('@user11', notification.text)
+        self.assertNotIn('Приватная причина жалобы', notification.text)
+        await self.click(f"1:admin:ban:reject:{request['id']}", user_id=2)
+        self.assertIsNone(self.store.db.execute('SELECT resolved_at FROM ban_requests').fetchone()[0])
+        await self.click(f"1:admin:ban:reject:{request['id']}", user_id=1)
+        self.assertEqual(self.store.db.execute('SELECT resolution FROM ban_requests').fetchone()[0], 'rejected')
+        self.assertIsNone(self.store.participant(11)['blocked_at'])
+        await self.click(f"1:mod:ban:t:{ticket['id']}", user_id=2)
+        await self.click('1:mod:ban:reason:rules', user_id=2)
+        await self.click('1:mod:ban:confirm', user_id=2)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ban_requests').fetchone()[0], 2)
+        second = self.store.db.execute('SELECT * FROM ban_requests WHERE resolved_at IS NULL').fetchone()
+        await self.click(f"1:admin:ban:req:{second['id']}", user_id=1)
+        self.assertNotIn('@user11', self.session.sent[-1].text)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        await self.click('1:admin:ban:confirm', user_id=1)
+        self.assertIsNotNone(self.store.participant(11)['blocked_at'])
+        self.assertEqual(self.store.db.execute('SELECT resolution FROM ban_requests WHERE id=?', (second['id'],)).fetchone()[0],
+                         'approved')
+        self.assertTrue(self.store.reset(1, None))
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ban_requests').fetchone()[0], 0)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        await self.click(f"1:admin:ban:req:{request['id']}", user_id=1)
+        self.assertIn('прошлой игре', self.session.sent[-1].text)
+
+    async def test_ban_request_retry_and_revoked_moderator(self):
+        self.store.save_profile(10, 'target10', '', '')
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (2)')
+        self.store.db.commit()
+        await self.click('1:mod:ban', user_id=2)
+        await self.send('target10', user_id=2)
+        await self.click('1:mod:ban:reason:rules', user_id=2)
+        self.store.db.execute('DELETE FROM moderators WHERE user_id=2')
+        self.store.db.commit()
+        await self.click('1:mod:ban:confirm', user_id=2)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ban_requests').fetchone()[0], 0)
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (2)')
+        self.store.db.commit()
+        await self.click('1:mod:ban', user_id=2)
+        await self.send('target10', user_id=2)
+        await self.click('1:mod:ban:reason:rules', user_id=2)
+        await self.click('1:mod:ban:confirm', user_id=2)
+        request = self.store.db.execute('SELECT * FROM ban_requests').fetchone()
+        now = datetime.now(timezone.utc) + timedelta(seconds=1)
+        self.session.fail_target = 1
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 1)
+        self.session.fail_target = None
+        await self.click(f"1:admin:ban:reject:{request['id']}", user_id=1)
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now + timedelta(seconds=30))
+        self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        await self.click('1:mod:ban', user_id=2)
+        await self.send('target10', user_id=2)
+        await self.click('1:mod:ban:reason:rules', user_id=2)
+        await self.click('1:mod:ban:confirm', user_id=2)
+        self.session.fail_target = 1
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now + timedelta(seconds=31))
+        self.session.fail_target = None
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now + timedelta(seconds=61))
+        notifications = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(notifications[0].chat_id, 1)
+        self.assertIn('@target10', notifications[0].text)
+
+    async def test_player_guide_on_start_and_menu(self):
+        await self.send('/start', user_id=90)
+        messages = [m for m in self.session.sent if isinstance(m, SendMessage) and m.chat_id == 90]
+        self.assertEqual(len(messages), 2)
+        guide, menu = messages
+        self.assertEqual(guide.parse_mode, 'Markdown')
+        for heading in ('*1. Регистрация*', '*2. Жеребьёвка*', '*3. Подготовка и передача подарка*',
+                        '*4. Завершение*', '*5. Помощь и жалобы*', '*6. Исключение участника*'):
+            self.assertIn(heading, guide.text)
+        self.assertIn(GIFT_BUDGET, guide.text)
+        self.assertIn('bitSanta', menu.text)
+        callbacks = [button.callback_data for row in menu.reply_markup.inline_keyboard for button in row]
+        self.assertIn('1:guide', callbacks)
+        await self.click('1:guide', user_id=90)
+        self.assertEqual(self.session.sent[-1].parse_mode, 'Markdown')
+        self.assertIn('*🎄 Как играть', self.session.sent[-1].text)
+        before = len(self.session.sent)
+        await self.send('/start join_1_abcdefghijklmnop', user_id=11)
+        messages = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0].parse_mode, 'Markdown')
+        self.assertIn('Регистрируясь', messages[1].text)
+        await self.click('1:reg:accept', user_id=11)
+        await self.send('книга', user_id=11)
+        await self.send('еда', user_id=11)
+        before = len(self.session.sent)
+        await self.send('/start', user_id=11)
+        messages = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertEqual(len(messages), 1)
+        self.assertIn('bitSanta', messages[0].text)
+
+    async def test_ticket_photo_dialog_and_reminders(self):
+        image = [PhotoSize(file_id='small', file_unique_id='s', width=10, height=10),
+                 PhotoSize(file_id='large', file_unique_id='l', width=100, height=100)]
+        await self.send('/support', user_id=90, username=None)
+        self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+        await self.click('1:support:request', user_id=90, username=None)
+        self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+        await self.send(None, user_id=90, username=None, photo=image, caption='  Подпись  ')
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        self.assertEqual((ticket['reason'], ticket['photo_file_id']), ('Подпись', 'large'))
+        self.assertEqual(self.session.sent[-1].text, 'Обращение сохранено')
+        before = len(self.session.sent)
+        await self.click(f"1:mod:view:{ticket['id']}", user_id=1)
+        displayed = self.session.sent[before:]
+        self.assertTrue(any(isinstance(m, SendPhoto) and m.photo == 'large' and m.chat_id == 1 for m in displayed))
+        self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+        before = len(self.session.sent)
+        await self.click(f"1:tk:v:{ticket['subject_token']}", user_id=90)
+        self.assertTrue(any(isinstance(m, SendPhoto) and m.photo == 'large' for m in self.session.sent[before:]))
+        self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+        await self.click(f"1:mod:reply:{ticket['id']}", user_id=1)
+        self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+        reply_image = [PhotoSize(file_id='staff-photo', file_unique_id='staff', width=1, height=1)]
+        await self.send(None, user_id=1, photo=reply_image, caption='  Ответ с фото  ')
+        stored = self.store.db.execute('SELECT * FROM ticket_messages').fetchone()
+        self.assertEqual((stored['side'], stored['body'], stored['photo_file_id']), ('staff', 'Ответ с фото', 'staff-photo'))
+        events = [row['kind'] for row in self.store.db.execute('SELECT * FROM outbox ORDER BY id')]
+        self.assertEqual(events, ['ticket_staff_photo', 'ticket_staff'])
+        await self.click(f"1:mod:close:{ticket['id']}", user_id=1)
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc) + timedelta(seconds=1))
+        delivered = [m for m in self.session.sent[before:] if isinstance(m, (SendPhoto, SendMessage))]
+        self.assertEqual(len(delivered), 2)
+        self.assertIsInstance(delivered[0], SendPhoto)
+        self.assertEqual((delivered[0].chat_id, delivered[0].photo), (90, 'staff-photo'))
+        self.assertIsInstance(delivered[1], SendMessage)
+        self.assertEqual(delivered[1].chat_id, 90)
+        self.assertIn('Ответ с фото', delivered[1].text)
+        self.assertIn(ANONYMITY_REMINDER, delivered[1].text)
+        self.assertNotIn('Подпись', delivered[1].text)
+        self.assertNotIn(str(ticket['id']), delivered[1].text)
+        await self.click(f"1:mod:open:{ticket['id']}", user_id=1)
+        await self.click(f"1:tk:r:{ticket['subject_token']}", user_id=90)
+        self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+        before = len(self.session.sent)
+        await self.send(None, user_id=90, photo=image)
+        self.assertEqual(self.session.sent[-1].text, 'Ответ сохранён.')
+        self.assertFalse(any(isinstance(m, SendPhoto) for m in self.session.sent[before:]))
+        stored = self.store.db.execute("SELECT * FROM ticket_messages WHERE side='subject'").fetchone()
+        self.assertEqual((stored['body'], stored['photo_file_id']), ('', 'large'))
+        for user, action in ((1, f"1:mod:h:{ticket['id']}:0"),
+                             (90, f"1:tk:h:{ticket['subject_token']}:0")):
+            before = len(self.session.sent)
+            await self.click(action, user_id=user)
+            self.assertTrue(any(isinstance(m, SendPhoto) and m.photo == 'large' for m in self.session.sent[before:]))
+            self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+
+    async def test_ticket_photo_rejects_forwarded_album_and_long_caption(self):
+        image = [PhotoSize(file_id='valid', file_unique_id='v', width=1, height=1)]
+        origin = MessageOriginHiddenUser(type='hidden_user', date=datetime.now(timezone.utc), sender_user_name='X')
+        await self.click('1:support:request', user_id=90)
+        await self.send(None, user_id=90, photo=image, forward_origin=origin)
+        await self.send(None, user_id=90, photo=image, media_group_id='album')
+        await self.send(None, user_id=90, photo=image, caption='x' * 1001)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 0)
+        await self.send(None, user_id=90, photo=image, caption='x' * 1000)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        self.assertEqual(len(ticket['reason']), 1000)
+        self.assertEqual(ticket['photo_file_id'], 'valid')
+
+    async def test_complaint_photo_stays_hidden_from_subject(self):
+        for user in (10, 11):
+            self.store.save_profile(user, f'user{user}', '', '')
+        await self.click('1:support:complaint:other', user_id=10)
+        await self.send('@user11', user_id=10)
+        image = [PhotoSize(file_id='complaint-photo', file_unique_id='c', width=1, height=1)]
+        await self.send(None, user_id=10, photo=image, caption='Причина жалобы')
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        self.assertEqual(ticket['subject_id'], 11)
+        before = len(self.session.sent)
+        await self.click(f"1:mod:view:{ticket['id']}", user_id=1)
+        self.assertTrue(any(isinstance(m, SendPhoto) and m.photo == 'complaint-photo' for m in self.session.sent[before:]))
+        self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+        await self.click(f"1:mod:reply:{ticket['id']}", user_id=1)
+        await self.send('Уточнение', user_id=1)
+        before = len(self.session.sent)
+        await self.click(f"1:tk:v:{ticket['subject_token']}", user_id=11)
+        self.assertFalse(any(isinstance(m, SendPhoto) for m in self.session.sent[before:]))
+        self.assertNotIn('Причина жалобы', self.session.sent[-1].text)
+        self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+
+    async def test_staff_photo_delivery_retry_preserves_order(self):
+        image = [PhotoSize(file_id='staff-photo', file_unique_id='s', width=1, height=1)]
+        await self.click('1:support:request', user_id=90)
+        await self.send('Вопрос', user_id=90)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        await self.click(f"1:mod:reply:{ticket['id']}", user_id=1)
+        await self.send(None, user_id=1, photo=image, caption='Ответ')
+        now = datetime.now(timezone.utc) + timedelta(seconds=1)
+        self.session.fail_target = 90
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 2)
+        self.session.fail_target = None
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now + timedelta(seconds=30))
+        sent = [m for m in self.session.sent[before:] if isinstance(m, (SendPhoto, SendMessage))]
+        self.assertEqual([type(m) for m in sent], [SendPhoto, SendMessage])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+
+    async def test_ticket_photo_draft_respects_closure_and_role_revocation(self):
+        image = [PhotoSize(file_id='photo', file_unique_id='p', width=1, height=1)]
+        await self.click('1:support:request', user_id=90)
+        await self.send('Вопрос', user_id=90)
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (9)')
+        self.store.db.commit()
+        await self.click(f"1:mod:reply:{ticket['id']}", user_id=9)
+        self.store.db.execute('DELETE FROM moderators WHERE user_id=9')
+        self.store.db.commit()
+        await self.send(None, user_id=9, photo=image)
+        self.assertIn('доступ недоступен', self.session.sent[-1].text)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ticket_messages').fetchone()[0], 0)
+        await self.click(f"1:tk:r:{ticket['subject_token']}", user_id=90)
+        await self.click(f"1:mod:close:{ticket['id']}", user_id=1)
+        await self.send(None, user_id=90, photo=image)
+        self.assertIn('Диалог закрыт', self.session.sent[-1].text)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ticket_messages').fetchone()[0], 0)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
 
     async def test_admin_ticket_badge_counts_open_tickets(self):
         def ticket_button(message):

@@ -14,6 +14,37 @@ GIFT_BUDGET = ('Минимальный бюджет подарка — 500 ₽. 
                'слишком дорогой подарок или рассчитывать получить подарок намного дороже минимальной суммы. '
                'Главное — сделать человеку приятно и подарить новогоднее настроение!')
 GUIDANCE = 'Пожелания — ориентир, а не требование купить конкретную вещь.'
+ANONYMITY_REMINDER = ('🔒 Чтобы не раскрыть личность, не указывай имена, ники и контакты '
+                      'и проверь, нет ли личных данных на фото или в его метаданных. '
+                      'По содержанию текста и фото всё равно могут догадаться, кто ты.')
+GAME_GUIDE = (
+    '*🎄 Как играть в bitSanta*\n\n'
+    '*1. Регистрация*\n'
+    'Нажми «🎄 Участвовать», введи токен от организатора и заполни пожелания и стоп-лист. '
+    'Регистрируясь, ты обещаешь подготовить подарок; при чрезвычайной ситуации сразу сообщи организатору.\n\n'
+    + GIFT_BUDGET + '\n\n'
+    '*2. Жеребьёвка*\n'
+    'Организатор запускает жеребьёвку, когда соберутся участники. Бот покажет тебе одного получателя '
+    'и его пожелания. Твой Санта останется неизвестен. Для теста достаточно двух участников, '
+    'но тогда они смогут догадаться, кто кому дарит подарок.\n\n'
+    '*3. Подготовка и передача подарка*\n'
+    'Учитывай пожелания и стоп-лист. Когда подарок готов, отметь это в карточке получателя. '
+    'Напиши получателю или своему Санте через бот и договоритесь о передаче. Не пиши напрямую. '
+    'После встречи получатель нажимает «✅ Подарок получен». При желании Санта может раскрыть свой ник; '
+    'отменить раскрытие нельзя.\n\n'
+    '*4. Завершение*\n'
+    'Организатор завершает игру вручную. После этого подтвердить получение или написать игровому '
+    'собеседнику через бот уже нельзя; поддержка остаётся доступной.\n\n'
+    '*5. Помощь и жалобы*\n'
+    'В «🆘 Поддержка» можно отправить обращение или жалобу. На обращение модерация ответит тебе; '
+    'при ответе на жалобу сообщение получит тот участник, на которого она подана. '
+    'Модераторы могут попросить администратора исключить участника. '
+    'Не раскрывай личные данные в тексте и на фото: по содержанию могут догадаться, кто ты.\n\n'
+    '*6. Исключение участника*\n'
+    'Если участника исключат до жеребьёвки, он не попадёт в неё. Во время игры бот по возможности '
+    'назначит нового получателя затронутому Санте; если подарок уже подтверждён или пересвязать нельзя, '
+    'нового назначения может не быть. Исключённому остаётся доступна поддержка.'
+)
 
 
 def _with_menu(store, markup):
@@ -131,6 +162,26 @@ def exclusion_card(store, row):
     return text, None
 
 
+def ban_request_card(store, request_id):
+    request = store.db.execute('''SELECT r.*, p.username FROM ban_requests r
+        JOIN participants p ON p.user_id=r.target_id
+        WHERE r.id=? AND r.resolved_at IS NULL AND p.blocked_at IS NULL''', (request_id,)).fetchone()
+    if not request:
+        return None
+    prefix = f"{store.game()['round_id']:x}:"
+    target = (f"по жалобе №{request['ticket_id']}" if request['ticket_id'] is not None
+              else f"участника @{request['username']}")
+    reason = ('нарушение правил' if request['reason'] == 'rules'
+              else 'не может получить или вручить подарок')
+    buttons = [[InlineKeyboardButton(text='Рассмотреть', callback_data=f"{prefix}admin:ban:req:{request['id']}")],
+               [InlineKeyboardButton(text='Отклонить', callback_data=f"{prefix}admin:ban:reject:{request['id']}")]]
+    if request['ticket_id'] is not None:
+        buttons.insert(0, [InlineKeyboardButton(text='Открыть жалобу',
+            callback_data=f"{prefix}mod:view:{request['ticket_id']}")])
+    return (f'🚫 Модератор просит исключить {target}.\nПричина: {reason}.',
+            InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
 async def process_cycle(store, settings, bot, lock, now):
     """Run one automatic-draw check and drain currently deliverable events."""
     now = now.astimezone(timezone.utc)
@@ -145,31 +196,40 @@ async def process_cycle(store, settings, bot, lock, now):
         async with lock:
             row = store.db.execute('''SELECT o.* FROM outbox o
                 WHERE o.not_before <= ? AND o.kind IN ('draw','ready','unready','reveal',
-                    'player_blocked','recipient_left','santa_left','ticket_staff')
+                    'player_blocked','recipient_left','santa_left','ticket_staff','ticket_staff_photo','ban_request')
                 AND NOT EXISTS (SELECT 1 FROM outbox prev
                     WHERE prev.target_id=o.target_id AND prev.id<o.id)
                 ORDER BY o.id LIMIT 1''', (now.isoformat(),)).fetchone()
             if row is None:
                 return
+            photo = None
             if row['kind'] == 'draw':
                 card = recipient_card(store, row['assignment_id'], row['target_id'], controls=False)
             elif row['kind'] in ('ready', 'unready', 'reveal'):
                 card = incoming_card(store, row['assignment_id'], row['target_id'], event=row['kind'])
-            elif row['kind'] == 'ticket_staff':
-                msg = store.db.execute('''SELECT m.body, t.subject_token FROM ticket_messages m
+            elif row['kind'] in ('ticket_staff', 'ticket_staff_photo'):
+                msg = store.db.execute('''SELECT m.body, m.photo_file_id, t.subject_token FROM ticket_messages m
                     JOIN tickets t ON t.id=m.ticket_id WHERE m.id=? AND t.subject_id=?''',
                     (row['ticket_message_id'], row['target_id'])).fetchone()
                 if msg:
                     prefix = f"{store.game()['round_id']:x}:"
                     buttons = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                         text='Ответить модерации', callback_data=f"{prefix}tk:r:{msg['subject_token']}")]])
-                    card = ('🎫 Сообщение от модерации\n\n' + msg['body'], buttons)
+                    if row['kind'] == 'ticket_staff_photo':
+                        photo = msg['photo_file_id']
+                        card = ('', buttons) if photo else None
+                    else:
+                        card = ('🎫 Сообщение от модерации\n\n' + msg['body'] + '\n\n' + ANONYMITY_REMINDER, buttons)
                 else:
                     card = None
+            elif row['kind'] == 'ban_request':
+                card = ban_request_card(store, row['ban_request_id'])
             else:
                 card = exclusion_card(store, row)
             try:
-                if card is not None:
+                if photo:
+                    await bot.send_photo(row['target_id'], photo=photo, reply_markup=_with_menu(store, card[1]))
+                elif card is not None:
                     await bot.send_message(row['target_id'], card[0], reply_markup=_with_menu(store, card[1]))
             except TelegramRetryAfter as exc:
                 retry = now + timedelta(seconds=max(1, exc.retry_after))
@@ -208,6 +268,12 @@ def make_router(store, settings, bot_username, lock=None):
         markup = kwargs.pop('reply_markup', None)
         return await message.answer(text, reply_markup=_with_menu(store, markup), **kwargs)
 
+    async def _show_ticket_photo(message, photo_file_id):
+        try:
+            await message.answer_photo(photo=photo_file_id, reply_markup=_with_menu(store, None))
+        except TelegramAPIError:
+            await _answer(message, 'Не удалось показать фото. Попробуй открыть тикет ещё раз.')
+
     def is_staff(user_id):
         return (user_id == settings.admin_id or
                 store.db.execute('SELECT 1 FROM moderators WHERE user_id=?', (user_id,)).fetchone() is not None)
@@ -228,7 +294,8 @@ def make_router(store, settings, bot_username, lock=None):
             rows.append([('🎄 Участвовать', 'reg:join')])
         elif participant['blocked_at'] is None and game['drawn_at'] is None:
             rows.append([('✏️ Изменить пожелания', 'reg:edit')])
-        rows.extend([[('📜 Правила', 'rules')],
+        rows.extend([[('📘 Как играть', 'guide')],
+                     [('📜 Правила', 'rules')],
                      [('🆘 Поддержка', 'support')],
                      [('💬 Сообщения модерации', 'tk:list:0')]])
         recipient = 'Не назначен'
@@ -260,6 +327,9 @@ def make_router(store, settings, bot_username, lock=None):
                 f'🎯 Твой получатель: {recipient}{timing}')
         await message.answer(text, reply_markup=keyboard(rows))
 
+    async def game_guide(message):
+        await _answer(message, GAME_GUIDE, parse_mode='Markdown')
+
     async def field(message, form):
         label = 'Расскажи о своих пожеланиях.' if form['stage'] == 'wishes' else 'Что не стоит дарить? Например, сладости, печенье или любая еда.'
         sent = await _answer(message, f'{GIFT_BUDGET}\n\n{GUIDANCE}\n\n{label}', reply_markup=keyboard([
@@ -274,6 +344,9 @@ def make_router(store, settings, bot_username, lock=None):
     async def start(message):
         user = message.from_user.id
         forms.pop(user, None)
+        participant = store.participant(user)
+        if participant is None:
+            await game_guide(message)
         parts = (message.text or '').split(maxsplit=1)
         if len(parts) == 2:
             expected = f"join_{store.game()['round_id']:x}_{settings.invite_code}"
@@ -281,7 +354,7 @@ def make_router(store, settings, bot_username, lock=None):
             valid = (hmac.compare_digest(argument, expected.encode()) or
                      hmac.compare_digest(argument, settings.invite_code.encode()))
             if valid:
-                if store.participant(user) is None and store.game()['drawn_at'] is None:
+                if participant is None and store.game()['drawn_at'] is None:
                     await registration_consent(message, user)
                 else:
                     await menu(message, user)
@@ -326,7 +399,7 @@ def make_router(store, settings, bot_username, lock=None):
         if not is_staff(message.from_user.id):
             return
         forms.pop(message.from_user.id, None)
-        await staff_list(message, 'o', 0)
+        await staff_list(message, 'o', 0, message.from_user.id)
 
     @router.message(Command('admin'))
     async def admin(message):
@@ -345,6 +418,8 @@ def make_router(store, settings, bot_username, lock=None):
         rows.append([('👥 Модераторы', 'admin:mods:0')])
         rows.append([ticket_queue_button(settings.admin_id)])
         rows.append([('🚫 Исключить участника', 'admin:ban')])
+        pending = store.db.execute('SELECT COUNT(*) FROM ban_requests WHERE resolved_at IS NULL').fetchone()[0]
+        rows.append([(f'🚫 Запросы на исключение ({pending})', 'admin:ban:requests:0')])
         await _answer(message, f'Участников: {store.count()}\nСтатус: {status}\nТокен регистрации: {settings.invite_code}\n{link}', reply_markup=keyboard(rows))
 
     async def results_screen(message, page=0):
@@ -392,13 +467,32 @@ def make_router(store, settings, bot_username, lock=None):
         text = 'Модераторы:\n' + ('\n'.join(str(row['user_id']) for row in mods) if mods else 'Нет модераторов')
         await _answer(message, text, reply_markup=keyboard(rows))
 
+    async def ban_requests_screen(message, page):
+        if page < 0:
+            return
+        requests = store.db.execute('''SELECT r.id, r.ticket_id, p.username FROM ban_requests r
+            JOIN participants p ON p.user_id=r.target_id
+            WHERE r.resolved_at IS NULL ORDER BY r.id LIMIT 11 OFFSET ?''', (page * 10,)).fetchall()
+        rows = [[((f"Жалоба №{r['ticket_id']}" if r['ticket_id'] is not None else '@' + r['username']),
+                  f"admin:ban:show:{r['id']}")] for r in requests[:10]]
+        nav = []
+        if page:
+            nav.append(('⬅️', f'admin:ban:requests:{page - 1}'))
+        if len(requests) > 10:
+            nav.append(('➡️', f'admin:ban:requests:{page + 1}'))
+        if nav:
+            rows.append(nav)
+        rows.append([('↩️ В меню', 'menu')])
+        await _answer(message, 'Запросы на исключение' if requests else 'Запросов на исключение нет',
+                      reply_markup=keyboard(rows))
+
     async def support_screen(message):
-        await _answer(message, 'Выбери тип обращения. Не указывай имена, ники и контакты, если нужна анонимность.',
+        await _answer(message, 'Выбери тип обращения.\n\n' + ANONYMITY_REMINDER,
             reply_markup=keyboard([[('✉️ Обращение', 'support:request')],
                                    [('🚩 Жалоба на участника', 'support:complaint')],
                                    [('💬 Сообщения модерации', 'tk:list:0')], [('↩️ В меню', 'menu')]]))
 
-    async def staff_list(message, state, page):
+    async def staff_list(message, state, page, user_id):
         if state not in ('o', 'c') or page < 0:
             return
         closed = state == 'c'
@@ -417,6 +511,8 @@ def make_router(store, settings, bot_username, lock=None):
             nav.append(('➡️', f'mod:list:{state}:{page+1}'))
         if nav:
             buttons.append(nav)
+        if user_id != settings.admin_id:
+            buttons.append([('🚫 Запросить исключение', 'mod:ban')])
         buttons.append([('↩️ В меню', 'menu')])
         await _answer(message, 'Тикеты' if rows else 'Тикетов нет', reply_markup=keyboard(buttons))
 
@@ -431,8 +527,12 @@ def make_router(store, settings, bot_username, lock=None):
                          [('Закрыть', f"mod:close:{ticket['id']}")]])
         if user_id == settings.admin_id and ticket['kind'] == 'complaint':
             rows.append([('🚫 Исключить участника', f"admin:ban:t:{ticket['id']}")])
+        elif ticket['kind'] == 'complaint':
+            rows.append([('🚫 Запросить исключение', f"mod:ban:t:{ticket['id']}")])
         rows.append([('↩️ К тикетам', 'mod:list:o:0')])
-        await _answer(message, f"Тикет №{ticket['id']}\n{label}\n{state}\n\n{ticket['reason']}",
+        if ticket['photo_file_id']:
+            await _show_ticket_photo(message, ticket['photo_file_id'])
+        await _answer(message, f"Тикет №{ticket['id']}\n{label}\n{state}\n\n{ticket['reason']}\n\n{ANONYMITY_REMINDER}",
                              reply_markup=keyboard(rows))
 
     def subject_ticket(token, user):
@@ -464,6 +564,9 @@ def make_router(store, settings, bot_username, lock=None):
         token = ticket['subject_token']
         text = ('Твоё обращение:\n' + ticket['reason']) if ticket['kind'] == 'request' else 'Диалог с модерацией'
         text += '\n\nЗакрыт' if ticket['closed_at'] else '\n\nОткрыт'
+        text += '\n\n' + ANONYMITY_REMINDER
+        if ticket['kind'] == 'request' and ticket['photo_file_id']:
+            await _show_ticket_photo(message, ticket['photo_file_id'])
         rows = [[('📜 История', f'tk:h:{token}:0')]]
         if not ticket['closed_at']:
             rows.append([('Ответить модерации', f'tk:r:{token}')])
@@ -479,6 +582,9 @@ def make_router(store, settings, bot_username, lock=None):
         if item is None and page:
             return
         text = (('Модерация' if item['side'] == 'staff' else 'Пользователь') + '\n\n' + item['body']) if item else 'История пуста'
+        text += '\n\n' + ANONYMITY_REMINDER
+        if item and item['photo_file_id']:
+            await _show_ticket_photo(message, item['photo_file_id'])
         base = f"mod:h:{ticket['id']}:" if staff else f"tk:h:{ticket['subject_token']}:"
         encode = str if staff else lambda n: f'{n:x}'
         nav = []
@@ -496,6 +602,13 @@ def make_router(store, settings, bot_username, lock=None):
         await _answer(message, f'Исключить {label}? Выбери причину.', reply_markup=keyboard([
             [('Не может получить или вручить подарок', 'admin:ban:reason:unavailable')],
             [('Нарушение правил', 'admin:ban:reason:rules')], [('↩️ В меню', 'menu')]]))
+
+    async def moderator_ban_reason_screen(message, user, person, label, ticket_id=None):
+        forms[user] = {'stage': 'mod_ban_reason', 'target_id': person['user_id'], 'ticket_id': ticket_id,
+                       'label': label, 'round_id': store.game()['round_id']}
+        await _answer(message, f'Запросить исключение {label}? Выбери причину.', reply_markup=keyboard([
+            [('Не может получить или вручить подарок', 'mod:ban:reason:unavailable')],
+            [('Нарушение правил', 'mod:ban:reason:rules')], [('↩️ В меню', 'menu')]]))
 
     async def advance(message, user, value):
         form = forms[user]
@@ -533,13 +646,16 @@ def make_router(store, settings, bot_username, lock=None):
             return
         if key == 'menu':
             await menu(query.message, user)
+        elif key == 'guide':
+            forms.pop(user, None)
+            await game_guide(query.message)
         elif key == 'support':
             forms.pop(user, None)
             await support_screen(query.message)
         elif key == 'support:request':
             forms[user] = {'stage': 'ticket_new', 'kind': 'request', 'subject_id': user,
                            'round_id': store.game()['round_id']}
-            await _answer(query.message, 'Напиши обращение до 1000 символов. Не указывай имена, ники и контакты.',
+            await _answer(query.message, 'Отправь текст до 1000 символов или одно фото с подписью до 1000 символов.\n\n' + ANONYMITY_REMINDER,
                                        reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
         elif key == 'support:complaint':
             forms.pop(user, None)
@@ -568,8 +684,49 @@ def make_router(store, settings, bot_username, lock=None):
             subject = edge['santa_id'] if role == 'santa' else edge['recipient_id']
             forms[user] = {'stage': 'ticket_new', 'kind': 'complaint', 'subject_id': subject,
                            'edge_id': edge['id'], 'role': role, 'round_id': store.game()['round_id']}
-            await _answer(query.message, 'Напиши жалобу до 1000 символов. Не указывай имена, ники и контакты.',
+            await _answer(query.message, 'Отправь текст до 1000 символов или одно фото с подписью до 1000 символов.\n\n' + ANONYMITY_REMINDER,
                                        reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+        elif key == 'mod:ban' or key.startswith('mod:ban:'):
+            if not is_staff(user) or user == settings.admin_id:
+                forms.pop(user, None)
+                return
+            if key == 'mod:ban':
+                forms[user] = {'stage': 'mod_ban_lookup', 'round_id': store.game()['round_id']}
+                await _answer(query.message, 'Пришли числовой Telegram ID из /id или точный @username участника.',
+                              reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
+            elif key.startswith('mod:ban:t:'):
+                try:
+                    ticket_id = int(key.removeprefix('mod:ban:t:'))
+                    if not 1 <= ticket_id < 2**63:
+                        return
+                except ValueError:
+                    return
+                ticket = store.db.execute("SELECT * FROM tickets WHERE id=? AND kind='complaint'", (ticket_id,)).fetchone()
+                person = store.participant(ticket['subject_id']) if ticket else None
+                if not person or person['blocked_at'] is not None:
+                    await _answer(query.message, 'Запрос недоступен или участник не найден.')
+                    return
+                await moderator_ban_reason_screen(query.message, user, person, f'адресата тикета №{ticket_id}', ticket_id)
+            elif key.startswith('mod:ban:reason:'):
+                form = forms.get(user, {})
+                reason = key.removeprefix('mod:ban:reason:')
+                if form.get('stage') != 'mod_ban_reason' or reason not in ('unavailable', 'rules'):
+                    return
+                sent = await _answer(query.message, f"Отправить администратору запрос на исключение {form['label']}?",
+                                     reply_markup=keyboard([[('🚫 Да, отправить', 'mod:ban:confirm')],
+                                                            [('↩️ В меню', 'menu')]]))
+                form.update(stage='mod_ban_confirm', reason=reason, message_id=sent.message_id)
+            elif key == 'mod:ban:confirm':
+                form = forms.get(user, {})
+                if form.get('stage') != 'mod_ban_confirm' or form.get('message_id') != query.message.message_id:
+                    return
+                forms.pop(user, None)
+                result = store.request_ban(user, settings.admin_id, form['target_id'], form['reason'],
+                                           form['round_id'], datetime.now(timezone.utc), form['ticket_id'])
+                answers = {'created': 'Запрос сохранён; уведомление администратору поставлено на доставку.',
+                           'pending': 'Запрос на исключение этого участника уже ожидает решения.',
+                           'unavailable': 'Запрос недоступен или участник не найден.'}
+                await _answer(query.message, answers[result])
         elif key.startswith('mod:'):
             forms.pop(user, None)
             if not is_staff(user):
@@ -577,7 +734,7 @@ def make_router(store, settings, bot_username, lock=None):
             parts = key.split(':')
             try:
                 if len(parts) == 4 and parts[1] == 'list':
-                    await staff_list(query.message, parts[2], int(parts[3]))
+                    await staff_list(query.message, parts[2], int(parts[3]), user)
                     return
                 ticket_id = int(parts[2])
                 if not 1 <= ticket_id < 2**63:
@@ -594,7 +751,7 @@ def make_router(store, settings, bot_username, lock=None):
                 elif action == 'reply' and len(parts) == 3 and not ticket['closed_at']:
                     forms[user] = {'stage': 'ticket_reply', 'side': 'staff', 'ticket_id': ticket_id,
                                    'round_id': store.game()['round_id']}
-                    await _answer(query.message, 'Напиши ответ до 1000 символов. Не указывай идентифицирующие данные.',
+                    await _answer(query.message, 'Отправь текст до 1000 символов или одно фото с подписью до 1000 символов.\n\n' + ANONYMITY_REMINDER,
                                                reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
                 elif action in ('close', 'open') and len(parts) == 3:
                     closed = datetime.now(timezone.utc).isoformat() if action == 'close' else None
@@ -622,10 +779,55 @@ def make_router(store, settings, bot_username, lock=None):
                 elif parts[1] == 'r' and len(parts) == 3 and not ticket['closed_at']:
                     forms[user] = {'stage': 'ticket_reply', 'side': 'subject', 'ticket_id': ticket['id'],
                                    'round_id': store.game()['round_id']}
-                    await _answer(query.message, 'Напиши ответ до 1000 символов. Не указывай идентифицирующие данные.',
+                    await _answer(query.message, 'Отправь текст до 1000 символов или одно фото с подписью до 1000 символов.\n\n' + ANONYMITY_REMINDER,
                                                reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
             except (ValueError, IndexError, OverflowError):
                 return
+        elif key.startswith('admin:ban:requests:') and user == settings.admin_id:
+            try:
+                page = int(key.removeprefix('admin:ban:requests:'))
+                if page < 0 or page >= 2**59:
+                    return
+            except ValueError:
+                return
+            forms.pop(user, None)
+            await ban_requests_screen(query.message, page)
+        elif key.startswith('admin:ban:show:') and user == settings.admin_id:
+            try:
+                request_id = int(key.removeprefix('admin:ban:show:'))
+                if not 1 <= request_id < 2**63:
+                    return
+            except ValueError:
+                return
+            forms.pop(user, None)
+            card = ban_request_card(store, request_id)
+            if card:
+                await _answer(query.message, card[0], reply_markup=card[1])
+            else:
+                await _answer(query.message, 'Запрос уже рассмотрен или не найден.')
+        elif (key.startswith('admin:ban:req:') or key.startswith('admin:ban:reject:')) and user == settings.admin_id:
+            reject = key.startswith('admin:ban:reject:')
+            try:
+                request_id = int(key.rsplit(':', 1)[1])
+                if not 1 <= request_id < 2**63:
+                    return
+            except ValueError:
+                return
+            forms.pop(user, None)
+            if reject:
+                async with lock:
+                    changed = store.reject_ban_request(request_id, store.game()['round_id'], datetime.now(timezone.utc))
+                await _answer(query.message, 'Запрос отклонён.' if changed else 'Запрос уже рассмотрен или не найден.')
+            else:
+                request = store.db.execute('SELECT * FROM ban_requests WHERE id=? AND resolved_at IS NULL',
+                                           (request_id,)).fetchone()
+                person = store.participant(request['target_id']) if request else None
+                if not person or person['blocked_at'] is not None:
+                    await _answer(query.message, 'Запрос уже рассмотрен или участник не найден.')
+                    return
+                label = (f"адресата тикета №{request['ticket_id']}" if request['ticket_id'] is not None
+                         else '@' + person['username'])
+                await ban_reason_screen(query.message, user, person, label)
         elif key.startswith('admin:ban:t:') and user == settings.admin_id:
             try:
                 ticket_id = int(key.removeprefix('admin:ban:t:'))
@@ -939,7 +1141,7 @@ def make_router(store, settings, bot_username, lock=None):
                 return
             forms[user] = {'stage': 'ticket_new', 'kind': 'complaint',
                            'subject_id': matches[0]['user_id'], 'round_id': form['round_id']}
-            await _answer(message, 'Напиши жалобу до 1000 символов. Не указывай имена, ники и контакты.',
+            await _answer(message, 'Отправь текст до 1000 символов или одно фото с подписью до 1000 символов.\n\n' + ANONYMITY_REMINDER,
                                  reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
             return
         if form.get('stage') in ('ticket_new', 'ticket_reply'):
@@ -956,18 +1158,20 @@ def make_router(store, settings, bot_username, lock=None):
                     forms.pop(user, None)
                     await _answer(message, 'Диалог закрыт или доступ недоступен.')
                     return
-            text = (message.text or '').strip()
-            if not text or len(text) > 1000 or message.forward_origin is not None:
-                await _answer(message, 'Отправь непересланный текст длиной до 1000 символов, без вложений.')
+            photo_file_id = message.photo[-1].file_id if message.photo else None
+            text = ((message.caption if photo_file_id else message.text) or '').strip()
+            if ((not photo_file_id and not text) or len(text) > 1000
+                    or message.forward_origin is not None or message.media_group_id is not None):
+                await _answer(message, 'Отправь непересланный текст до 1000 символов или одно фото с подписью до 1000 символов, не альбом.')
                 return
             now = datetime.now(timezone.utc)
             if form['stage'] == 'ticket_new':
                 saved = store.create_ticket(form['kind'], form['subject_id'], user, text,
-                    form['round_id'], now, form.get('edge_id'), form.get('role'))
+                    form['round_id'], now, form.get('edge_id'), form.get('role'), photo_file_id=photo_file_id)
                 answer = ('Обращение сохранено' if form['kind'] == 'request' else 'Жалоба сохранена') if saved else 'Проверь адресата и выбери его заново или отправь обращение.'
             else:
                 saved = store.reply_ticket(form['ticket_id'], user, settings.admin_id, form['side'],
-                                           text, form['round_id'], now)
+                                           text, form['round_id'], now, photo_file_id=photo_file_id)
                 answer = ('Ответ сохранён и поставлен на доставку.' if form['side'] == 'staff'
                           else 'Ответ сохранён.') if saved else 'Диалог закрыт или доступ недоступен.'
             forms.pop(user, None)
@@ -990,8 +1194,10 @@ def make_router(store, settings, bot_username, lock=None):
             forms.pop(user, None)
             await moderators_screen(message)
             return
-        if form.get('stage') == 'ban_lookup':
-            if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
+        if form.get('stage') in ('ban_lookup', 'mod_ban_lookup'):
+            allowed = (user == settings.admin_id if form['stage'] == 'ban_lookup'
+                       else user != settings.admin_id and is_staff(user))
+            if not allowed or form['round_id'] != store.game()['round_id']:
                 forms.pop(user, None)
                 return
             text = (message.text or '').strip()
@@ -1005,7 +1211,10 @@ def make_router(store, settings, bot_username, lock=None):
             elif not rows or rows[0]['blocked_at'] is not None:
                 await _answer(message, 'Участник не найден')
             else:
-                await ban_reason_screen(message, user, rows[0], '@' + rows[0]['username'])
+                if form['stage'] == 'ban_lookup':
+                    await ban_reason_screen(message, user, rows[0], '@' + rows[0]['username'])
+                else:
+                    await moderator_ban_reason_screen(message, user, rows[0], '@' + rows[0]['username'])
             return
         if form.get('stage') == 'chat':
             target = chat_target(store, form['edge_id'], form['role'], user)

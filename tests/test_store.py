@@ -1,6 +1,7 @@
 import os
 import asyncio
 from datetime import datetime, timezone
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,6 +25,44 @@ class SettingsTests(unittest.TestCase):
 
 
 class StoreTests(unittest.TestCase):
+    def test_existing_ticket_database_is_migrated_without_data_loss(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'legacy.sqlite3')
+            db = sqlite3.connect(path)
+            db.executescript('''
+                CREATE TABLE tickets (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, subject_id INTEGER NOT NULL,
+                    subject_token TEXT NOT NULL UNIQUE, reason TEXT NOT NULL, created_at TEXT NOT NULL, closed_at TEXT);
+                CREATE TABLE ticket_messages (id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+                    side TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL);
+                CREATE TABLE outbox (id INTEGER PRIMARY KEY, target_id INTEGER NOT NULL, kind TEXT NOT NULL,
+                    assignment_id INTEGER, ticket_message_id INTEGER, not_before TEXT NOT NULL);
+                INSERT INTO tickets VALUES (1, 'request', 90, 'legacy-token', 'Старый вопрос', '2026-01-01', NULL);
+                INSERT INTO ticket_messages VALUES (1, 1, 'staff', 'Старый ответ', '2026-01-02');
+            ''')
+            db.close()
+            store = GameStore(path)
+            try:
+                ticket = store.db.execute('SELECT * FROM tickets WHERE id=1').fetchone()
+                message = store.db.execute('SELECT * FROM ticket_messages WHERE id=1').fetchone()
+                self.assertEqual(ticket['reason'], 'Старый вопрос')
+                self.assertIsNone(ticket['photo_file_id'])
+                self.assertEqual(message['body'], 'Старый ответ')
+                self.assertIn('ban_request_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
+                self.assertIsNone(message['photo_file_id'])
+                self.assertTrue(store.create_ticket('request', 91, 91, '', 1, now, photo_file_id='initial-photo'))
+                self.assertTrue(store.reply_ticket(1, 1, 1, 'staff', 'Фото', 1, now, photo_file_id='reply-photo'))
+            finally:
+                store.close()
+            store = GameStore(path)
+            try:
+                self.assertEqual(store.db.execute('SELECT photo_file_id FROM tickets WHERE subject_id=91').fetchone()[0], 'initial-photo')
+                self.assertEqual(store.db.execute('SELECT photo_file_id FROM ticket_messages WHERE body=?', ('Фото',)).fetchone()[0], 'reply-photo')
+                self.assertEqual([row['kind'] for row in store.db.execute('SELECT * FROM outbox ORDER BY id')],
+                                 ['ticket_staff_photo', 'ticket_staff'])
+            finally:
+                store.close()
+
     def test_profiles_and_phase(self):
         store = GameStore(':memory:')
         try:

@@ -35,22 +35,38 @@ class GameStore:
             CREATE TABLE IF NOT EXISTS tickets (
                 id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('request','complaint')),
                 subject_id INTEGER NOT NULL, subject_token TEXT NOT NULL UNIQUE, reason TEXT NOT NULL,
-                created_at TEXT NOT NULL, closed_at TEXT
+                created_at TEXT NOT NULL, closed_at TEXT, photo_file_id TEXT
             );
             CREATE TABLE IF NOT EXISTS ticket_messages (
                 id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
                 side TEXT NOT NULL CHECK(side IN ('staff','subject')), body TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL, photo_file_id TEXT
             );
+            CREATE TABLE IF NOT EXISTS ban_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_id INTEGER NOT NULL REFERENCES participants(user_id),
+                ticket_id INTEGER REFERENCES tickets(id),
+                reason TEXT NOT NULL CHECK(reason IN ('unavailable','rules')),
+                created_at TEXT NOT NULL, resolved_at TEXT, resolution TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ban_requests_pending_target
+                ON ban_requests(target_id) WHERE resolved_at IS NULL;
             CREATE TABLE IF NOT EXISTS outbox (
                 id INTEGER PRIMARY KEY,
                 target_id INTEGER NOT NULL,
                 kind TEXT NOT NULL,
                 assignment_id INTEGER,
                 ticket_message_id INTEGER,
+                ban_request_id INTEGER,
                 not_before TEXT NOT NULL
             );
         ''')
+        for table, column, column_type in (('tickets', 'photo_file_id', 'TEXT'),
+                                           ('ticket_messages', 'photo_file_id', 'TEXT'),
+                                           ('outbox', 'ban_request_id', 'INTEGER')):
+            columns = {row['name'] for row in self.db.execute(f'PRAGMA table_info({table})')}
+            if column not in columns:
+                self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {column_type}')
         self.db.commit()
 
     def close(self):
@@ -172,6 +188,8 @@ class GameStore:
             timestamp = now.astimezone(timezone.utc).isoformat()
             self.db.execute('UPDATE participants SET blocked_at=?, block_reason=? WHERE user_id=?',
                             (timestamp, reason, user_id))
+            self.db.execute('''UPDATE ban_requests SET resolved_at=?, resolution='approved'
+                WHERE target_id=? AND resolved_at IS NULL''', (timestamp, user_id))
             edges = [row for row in (incoming, outgoing) if row is not None]
             for edge in edges:
                 self.db.execute("""DELETE FROM outbox WHERE kind IN ('draw','ready','unready','reveal')
@@ -202,7 +220,49 @@ class GameStore:
             self.db.rollback()
             raise
 
-    def create_ticket(self, kind, subject_id, reporter_id, body, round_id, now, edge_id=None, role=None):
+    def request_ban(self, moderator_id, admin_id, target_id, reason, round_id, now, ticket_id=None):
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            person = self.participant(target_id)
+            moderator = self.db.execute('SELECT 1 FROM moderators WHERE user_id=?', (moderator_id,)).fetchone()
+            ticket = (self.db.execute('SELECT kind, subject_id FROM tickets WHERE id=?', (ticket_id,)).fetchone()
+                      if ticket_id is not None else None)
+            if (self.game()['round_id'] != round_id or moderator_id == admin_id or not moderator
+                    or person is None or person['blocked_at'] is not None or reason not in ('unavailable', 'rules')
+                    or (ticket_id is not None and
+                        (ticket is None or ticket['kind'] != 'complaint' or ticket['subject_id'] != target_id))):
+                self.db.rollback()
+                return 'unavailable'
+            if self.db.execute('SELECT 1 FROM ban_requests WHERE target_id=? AND resolved_at IS NULL',
+                               (target_id,)).fetchone():
+                self.db.rollback()
+                return 'pending'
+            timestamp = now.astimezone(timezone.utc).isoformat()
+            request = self.db.execute('''INSERT INTO ban_requests(target_id,ticket_id,reason,created_at)
+                                      VALUES (?,?,?,?)''', (target_id, ticket_id, reason, timestamp))
+            self.db.execute('''INSERT INTO outbox(target_id,kind,ban_request_id,not_before)
+                            VALUES (?,?,?,?)''', (admin_id, 'ban_request', request.lastrowid, timestamp))
+            self.db.commit()
+            return 'created'
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def reject_ban_request(self, request_id, round_id, now):
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            if self.game()['round_id'] != round_id:
+                self.db.rollback()
+                return False
+            cursor = self.db.execute('''UPDATE ban_requests SET resolved_at=?, resolution='rejected'
+                WHERE id=? AND resolved_at IS NULL''', (now.astimezone(timezone.utc).isoformat(), request_id))
+            self.db.commit()
+            return cursor.rowcount == 1
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def create_ticket(self, kind, subject_id, reporter_id, body, round_id, now, edge_id=None, role=None, photo_file_id=None):
         self.db.execute('BEGIN IMMEDIATE')
         try:
             valid = self.game()['round_id'] == round_id
@@ -220,15 +280,17 @@ class GameStore:
             if not valid:
                 self.db.rollback()
                 return False
-            self.db.execute('INSERT INTO tickets(kind,subject_id,subject_token,reason,created_at) VALUES (?,?,?,?,?)',
-                            (kind, subject_id, secrets.token_urlsafe(12), body, now.astimezone(timezone.utc).isoformat()))
+            self.db.execute('''INSERT INTO tickets(kind,subject_id,subject_token,reason,created_at,photo_file_id)
+                            VALUES (?,?,?,?,?,?)''',
+                            (kind, subject_id, secrets.token_urlsafe(12), body,
+                             now.astimezone(timezone.utc).isoformat(), photo_file_id))
             self.db.commit()
             return True
         except BaseException:
             self.db.rollback()
             raise
 
-    def reply_ticket(self, ticket_id, actor_id, admin_id, side, body, round_id, now):
+    def reply_ticket(self, ticket_id, actor_id, admin_id, side, body, round_id, now, photo_file_id=None):
         self.db.execute('BEGIN IMMEDIATE')
         try:
             ticket = self.db.execute('SELECT * FROM tickets WHERE id=?', (ticket_id,)).fetchone()
@@ -243,9 +305,12 @@ class GameStore:
                 self.db.rollback()
                 return False
             timestamp = now.astimezone(timezone.utc).isoformat()
-            msg = self.db.execute('INSERT INTO ticket_messages(ticket_id,side,body,created_at) VALUES (?,?,?,?)',
-                                  (ticket_id, side, body, timestamp))
+            msg = self.db.execute('''INSERT INTO ticket_messages(ticket_id,side,body,created_at,photo_file_id)
+                                  VALUES (?,?,?,?,?)''', (ticket_id, side, body, timestamp, photo_file_id))
             if side == 'staff':
+                if photo_file_id:
+                    self.db.execute('INSERT INTO outbox(target_id,kind,ticket_message_id,not_before) VALUES (?,?,?,?)',
+                                    (ticket['subject_id'], 'ticket_staff_photo', msg.lastrowid, timestamp))
                 self.db.execute('INSERT INTO outbox(target_id,kind,ticket_message_id,not_before) VALUES (?,?,?,?)',
                                 (ticket['subject_id'], 'ticket_staff', msg.lastrowid, timestamp))
             self.db.commit()
@@ -275,7 +340,7 @@ class GameStore:
             if self.game()['round_id'] != round_id:
                 self.db.rollback()
                 return False
-            for table in ('outbox', 'ticket_messages', 'tickets', 'assignments', 'participants'):
+            for table in ('outbox', 'ban_requests', 'ticket_messages', 'tickets', 'assignments', 'participants'):
                 self.db.execute(f'DELETE FROM {table}')
             retired = draw_at.astimezone(timezone.utc).isoformat() if draw_at is not None else self.game()['retired_draw_at']
             self.db.execute('''UPDATE game SET round_id=round_id+1, drawn_at=NULL,
