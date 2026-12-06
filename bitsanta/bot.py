@@ -255,6 +255,25 @@ def make_router(store, settings, bot_username, lock=None):
             await message.answer('Ссылка или токен недействительны. Возьми актуальные данные у организатора.')
         await menu(message, user)
 
+    @router.message(Command('menu'))
+    async def menu_command(message):
+        await menu(message, message.from_user.id)
+
+    @router.message(Command('help'))
+    async def help_command(message):
+        text = ('Команды bitSanta:\n'
+                '/menu — главное меню\n'
+                '/help — справка\n'
+                '/stats — число участников\n'
+                '/support — поддержка\n'
+                '/id — твой Telegram ID\n'
+                '/start — открыть главное меню')
+        if is_staff(message.from_user.id):
+            text += '\n/mod — жалобы и тикеты'
+        if message.from_user.id == settings.admin_id:
+            text += '\n/admin — управление игрой'
+        await message.answer(text)
+
     @router.message(Command('id'))
     async def identity(message):
         await message.answer(str(message.from_user.id))
@@ -291,8 +310,7 @@ def make_router(store, settings, bot_username, lock=None):
                 [('🧹 Сбросить игру', 'admin:reset')]]
         rows.append([('👥 Модераторы', 'admin:mods:0')])
         rows.append([('🎫 Жалобы и тикеты', 'mod:list:o:0')])
-        if game['drawn_at'] and not game['ended_at']:
-            rows.append([('🚫 Исключить участника', 'admin:ban')])
+        rows.append([('🚫 Исключить участника', 'admin:ban')])
         await message.answer(f'Участников: {store.count()}\nСтатус: {status}\nТокен регистрации: {settings.invite_code}\n{link}', reply_markup=keyboard(rows))
 
     async def results_screen(message, page=0):
@@ -377,7 +395,7 @@ def make_router(store, settings, bot_username, lock=None):
         else:
             rows.extend([[('Ответить в диалог', f"mod:reply:{ticket['id']}")],
                          [('Закрыть', f"mod:close:{ticket['id']}")]])
-        if user_id == settings.admin_id and ticket['kind'] == 'complaint' and store.game()['drawn_at'] and not store.game()['ended_at']:
+        if user_id == settings.admin_id and ticket['kind'] == 'complaint':
             rows.append([('🚫 Исключить участника', f"admin:ban:t:{ticket['id']}")])
         rows.append([('↩️ К тикетам', 'mod:list:o:0')])
         await message.answer(f"Тикет №{ticket['id']}\n{label}\n{state}\n\n{ticket['reason']}",
@@ -583,8 +601,7 @@ def make_router(store, settings, bot_username, lock=None):
                 return
             ticket = store.db.execute("SELECT * FROM tickets WHERE id=? AND kind='complaint'", (ticket_id,)).fetchone()
             person = store.participant(ticket['subject_id']) if ticket else None
-            game = store.game()
-            if not person or person['blocked_at'] is not None or not game['drawn_at'] or game['ended_at']:
+            if not person or person['blocked_at'] is not None:
                 await query.message.answer('Исключение недоступно или участник не найден.')
                 return
             await ban_reason_screen(query.message, user, person, f'адресата тикета №{ticket_id}')
@@ -672,9 +689,6 @@ def make_router(store, settings, bot_username, lock=None):
         elif key == 'admin:ban' and user == settings.admin_id:
             game = store.game()
             forms.pop(user, None)
-            if not game['drawn_at'] or game['ended_at']:
-                await query.message.answer('Исключение доступно только во время обмена подарками.')
-                return
             forms[user] = {'stage': 'ban_lookup', 'round_id': game['round_id']}
             await query.message.answer('Пришли числовой Telegram ID из /id или точный @username участника.',
                                        reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
@@ -949,10 +963,9 @@ def make_router(store, settings, bot_username, lock=None):
             text = (message.text or '').strip()
             if text.isascii() and text.isdecimal() and len(text) <= 16:
                 rows = store.db.execute('SELECT * FROM participants WHERE user_id=?', (int(text),)).fetchall()
-            elif text.startswith('@'):
-                rows = store.db.execute('SELECT * FROM participants WHERE username=? COLLATE NOCASE', (text[1:],)).fetchall()
             else:
-                rows = []
+                username = text[1:] if text.startswith('@') else text
+                rows = store.db.execute('SELECT * FROM participants WHERE username=? COLLATE NOCASE', (username,)).fetchall()
             if len(rows) > 1:
                 await message.answer('Несколько участников с таким ником. Пришли числовой ID.')
             elif not rows or rows[0]['blocked_at'] is not None:

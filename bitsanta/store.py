@@ -155,18 +155,20 @@ class GameStore:
             raise
 
     def exclude(self, user_id, reason, round_id, now):
-        """Remove only unconfirmed edges touching a participant and reconnect when possible."""
+        """Exclude a participant, reconnecting affected edges only during exchange."""
         self.db.execute('BEGIN IMMEDIATE')
         try:
             game = self.game()
             person = self.participant(user_id)
-            if (game['round_id'] != round_id or not game['drawn_at'] or game['ended_at']
-                    or person is None or person['blocked_at'] is not None
+            if (game['round_id'] != round_id or person is None or person['blocked_at'] is not None
                     or reason not in ('unavailable', 'rules')):
                 self.db.rollback()
                 return False
-            incoming = self.db.execute('SELECT * FROM assignments WHERE recipient_id=?', (user_id,)).fetchone()
-            outgoing = self.db.execute('SELECT * FROM assignments WHERE santa_id=?', (user_id,)).fetchone()
+            if game['drawn_at'] and not game['ended_at']:
+                incoming = self.db.execute('SELECT * FROM assignments WHERE recipient_id=?', (user_id,)).fetchone()
+                outgoing = self.db.execute('SELECT * FROM assignments WHERE santa_id=?', (user_id,)).fetchone()
+            else:
+                incoming = outgoing = None
             timestamp = now.astimezone(timezone.utc).isoformat()
             self.db.execute('UPDATE participants SET blocked_at=?, block_reason=? WHERE user_id=?',
                             (timestamp, reason, user_id))

@@ -75,7 +75,6 @@ class StoreTests(unittest.TestCase):
                 try:
                     for i in range(1, 5):
                         store.save_profile(i, f'user{i}', '', '')
-                    self.assertFalse(store.exclude(2, 'rules', 1, now))
                     store.db.execute("UPDATE game SET drawn_at='2026-01-01T00:00:00+00:00'")
                     store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
                                          [(1, 2), (2, 3), (3, 4), (4, 1)])
@@ -102,6 +101,30 @@ class StoreTests(unittest.TestCase):
                     self.assertCountEqual(events, [(2, 'player_blocked'), (1, 'recipient_left'), (3, 'santa_left')])
                 finally:
                     store.close()
+
+    def test_exclusion_before_draw_and_after_finish(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        store = GameStore(':memory:')
+        try:
+            for user in range(1, 5):
+                store.save_profile(user, f'user{user}', '', '')
+            self.assertTrue(store.exclude(2, 'rules', 1, now))
+            self.assertFalse(store.save_profile(2, 'user2', 'new wishes', ''))
+            self.assertEqual(store.draw(now), 'ok')
+            edges = list(store.db.execute('SELECT santa_id, recipient_id FROM assignments'))
+            self.assertEqual(len(edges), 3)
+            self.assertTrue(all(2 not in tuple(row) for row in edges))
+            self.assertTrue(store.finish(1, now))
+            before = [tuple(row) for row in store.db.execute('SELECT * FROM assignments ORDER BY id')]
+            self.assertTrue(store.exclude(3, 'unavailable', 1, now))
+            after = [tuple(row) for row in store.db.execute('SELECT * FROM assignments ORDER BY id')]
+            self.assertEqual(after, before)
+            self.assertEqual(store.count(), 2)
+            events = list(store.db.execute("SELECT kind, target_id FROM outbox WHERE target_id=3"))
+            self.assertEqual([tuple(row) for row in events], [('player_blocked', 3)])
+            self.assertFalse(store.exclude(3, 'rules', 1, now))
+        finally:
+            store.close()
 
     def test_exclusion_never_creates_self_assignment(self):
         store = GameStore(':memory:')

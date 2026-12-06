@@ -344,6 +344,74 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('новый Тайный Санта', to_recipient.text)
         self.assertNotIn('@user1', to_recipient.text)
 
+    async def test_admin_can_exclude_by_username_in_every_phase(self):
+        now = datetime.now(timezone.utc)
+        for phase in ('registration', 'exchange', 'ended'):
+            with self.subTest(phase=phase):
+                round_id = self.store.game()['round_id']
+                prefix = f'{round_id:x}:'
+                for user in (2, 3, 4):
+                    self.store.save_profile(user, f'user{user}', '', '')
+                if phase != 'registration':
+                    self.assertEqual(self.store.draw(now), 'ok')
+                if phase == 'ended':
+                    self.assertTrue(self.store.finish(round_id, now))
+                before = [tuple(row) for row in self.store.db.execute('SELECT * FROM assignments ORDER BY id')]
+                await self.send('/admin', user_id=1)
+                labels = [button.text for row in self.session.sent[-1].reply_markup.inline_keyboard for button in row]
+                self.assertIn('🚫 Исключить участника', labels)
+                await self.click(prefix + 'admin:ban', user_id=9)
+                await self.send('user2', user_id=9)
+                self.assertIsNone(self.store.participant(2)['blocked_at'])
+                await self.click(prefix + 'admin:ban', user_id=1)
+                await self.send('@USER2' if phase == 'exchange' else 'UsEr2', user_id=1)
+                self.assertIn('@user2', self.session.sent[-1].text)
+                await self.click(prefix + 'admin:ban:reason:rules', user_id=1)
+                confirmation = len(self.session.sent)
+                await self.click(prefix + 'admin:ban:confirm', user_id=1, message_id=confirmation)
+                self.assertIsNotNone(self.store.participant(2)['blocked_at'])
+                self.assertEqual(self.store.count(), 2)
+                after = [tuple(row) for row in self.store.db.execute('SELECT * FROM assignments ORDER BY id')]
+                if phase in ('registration', 'ended'):
+                    self.assertEqual(after, before)
+                else:
+                    self.assertTrue(all(2 not in (row[1], row[2]) for row in after))
+                if phase != 'ended':
+                    await self.click(prefix + 'admin:ban:confirm', user_id=1, message_id=confirmation)
+                    self.assertEqual(self.store.count(), 2)
+                self.assertTrue(self.store.reset(round_id, None))
+
+    async def test_menu_and_help_commands(self):
+        await self.send('/start join_1_abcdefghijklmnop')
+        await self.click('1:reg:accept')
+        await self.send('книга')
+        await self.send('/menu')
+        self.assertIn('🎄 bitSanta', self.session.sent[-1].text)
+        await self.send('печенье')
+        self.assertEqual(self.store.count(), 0)
+        await self.send('/help')
+        text = self.session.sent[-1].text
+        self.assertIn('/menu', text)
+        self.assertIn('/help', text)
+        self.assertIn('/support', text)
+        self.assertNotIn('/admin', text)
+        await self.send('/help', user_id=1)
+        self.assertIn('/admin', self.session.sent[-1].text)
+        self.assertIn('/mod', self.session.sent[-1].text)
+
+    async def test_exclusion_confirmation_uses_current_phase(self):
+        now = datetime.now(timezone.utc)
+        for user in (2, 3, 4, 5):
+            self.store.save_profile(user, f'user{user}', '', '')
+        await self.click('1:admin:ban', user_id=1)
+        await self.send('user2', user_id=1)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        confirmation = len(self.session.sent)
+        self.assertEqual(self.store.draw(now), 'ok')
+        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirmation)
+        self.assertIsNotNone(self.store.participant(2)['blocked_at'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM assignments').fetchone()[0], 3)
+
     async def test_moderator_grant_and_revoke(self):
         await self.click('1:admin:mods:add', user_id=2)
         await self.send('3', user_id=2)
@@ -896,7 +964,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send('Жалоба после игры', user_id=3)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 2)
         await self.click('1:admin:ban', user_id=1)
-        self.assertIn('только во время', self.session.sent[-1].text)
+        self.assertIn('@username', self.session.sent[-1].text)
         await self.click('1:admin:ban', user_id=9)
         self.assertEqual(self.store.count(), 2)
 
