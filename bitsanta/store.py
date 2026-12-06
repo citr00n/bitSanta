@@ -19,7 +19,7 @@ class GameStore:
             INSERT OR IGNORE INTO game(id) VALUES (1);
             CREATE TABLE IF NOT EXISTS participants (
                 user_id INTEGER PRIMARY KEY, username TEXT NOT NULL, wishes TEXT NOT NULL,
-                exclusions TEXT NOT NULL, blocked_at TEXT, block_reason TEXT
+                exclusions TEXT NOT NULL, blocked_at TEXT, block_reason TEXT, withdrawn_at TEXT
             );
             CREATE TABLE IF NOT EXISTS moderators (
                 user_id INTEGER PRIMARY KEY
@@ -61,7 +61,8 @@ class GameStore:
                 not_before TEXT NOT NULL
             );
         ''')
-        for table, column, column_type in (('tickets', 'photo_file_id', 'TEXT'),
+        for table, column, column_type in (('participants', 'withdrawn_at', 'TEXT'),
+                                           ('tickets', 'photo_file_id', 'TEXT'),
                                            ('ticket_messages', 'photo_file_id', 'TEXT'),
                                            ('outbox', 'ban_request_id', 'INTEGER')):
             columns = {row['name'] for row in self.db.execute(f'PRAGMA table_info({table})')}
@@ -79,7 +80,7 @@ class GameStore:
         return self.db.execute('SELECT * FROM participants WHERE user_id=?', (user_id,)).fetchone()
 
     def count(self):
-        return self.db.execute('SELECT COUNT(*) FROM participants WHERE blocked_at IS NULL').fetchone()[0]
+        return self.db.execute('SELECT COUNT(*) FROM participants WHERE blocked_at IS NULL AND withdrawn_at IS NULL').fetchone()[0]
 
     def save_profile(self, user_id, username, wishes, exclusions):
         self.db.execute('BEGIN IMMEDIATE')
@@ -93,10 +94,26 @@ class GameStore:
                 return False
             self.db.execute('''INSERT INTO participants(user_id, username, wishes, exclusions)
                 VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET
-                username=excluded.username, wishes=excluded.wishes, exclusions=excluded.exclusions''',
+                username=excluded.username, wishes=excluded.wishes, exclusions=excluded.exclusions, withdrawn_at=NULL''',
                 (user_id, username, wishes, exclusions))
             self.db.commit()
             return True
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def withdraw(self, user_id, round_id, now):
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            game = self.game()
+            if game['round_id'] != round_id or game['drawn_at'] is not None:
+                self.db.rollback()
+                return False
+            cursor = self.db.execute('''UPDATE participants SET withdrawn_at=?, wishes='', exclusions=''
+                WHERE user_id=? AND blocked_at IS NULL AND withdrawn_at IS NULL''',
+                (now.astimezone(timezone.utc).isoformat(), user_id))
+            self.db.commit()
+            return cursor.rowcount == 1
         except BaseException:
             self.db.rollback()
             raise
@@ -114,7 +131,7 @@ class GameStore:
                 self.db.rollback()
                 return 'drawn'
             ids = [row[0] for row in self.db.execute(
-                'SELECT user_id FROM participants WHERE blocked_at IS NULL')]
+                'SELECT user_id FROM participants WHERE blocked_at IS NULL AND withdrawn_at IS NULL')]
             if len(ids) < 2:
                 self.db.rollback()
                 return 'too_few'

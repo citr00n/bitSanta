@@ -70,6 +70,133 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
 
+    async def test_withdrawal_confirmation_and_reregistration(self):
+        self.store.save_profile(10, 'alice', 'книга', 'печенье')
+        await self.send('/menu')
+        callbacks = [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertIn('1:reg:leave', callbacks)
+        await self.click('1:reg:edit')
+        await self.send('новое')
+        await self.click('1:reg:leave')
+        confirmation = len(self.session.sent)
+        await self.click('1:menu')
+        await self.click('1:reg:leave:confirm', message_id=confirmation)
+        self.assertEqual(self.store.count(), 1)
+        self.assertEqual(self.store.participant(10)['wishes'], 'книга')
+        await self.click('1:reg:leave')
+        confirmation = len(self.session.sent)
+        await self.click('1:reg:leave:confirm', message_id=confirmation + 1)
+        self.assertEqual(self.store.count(), 1)
+        await self.click('1:reg:leave:confirm', message_id=confirmation)
+        self.assertEqual(self.store.count(), 0)
+        self.assertEqual((self.store.participant(10)['wishes'], self.store.participant(10)['exclusions']), ('', ''))
+        callbacks = [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertIn('1:reg:join', callbacks)
+        self.assertNotIn('1:reg:leave', callbacks)
+        await self.send('старый стоп-лист')
+        self.assertEqual(self.store.count(), 0)
+        await self.click('1:reg:join')
+        await self.send('abcdefghijklmnop')
+        self.assertIn('До жеребьёвки можно выйти', self.session.sent[-1].text)
+        await self.click('1:reg:accept')
+        await self.send('новая книга')
+        await self.send('молоко')
+        self.assertEqual(self.store.count(), 1)
+        self.assertEqual(self.store.participant(10)['wishes'], 'новая книга')
+        await self.click('1:reg:leave')
+        await self.click('1:reg:leave:confirm')
+        await self.send('/start join_1_abcdefghijklmnop')
+        self.assertIn('Регистрируясь', self.session.sent[-1].text)
+        await self.click('1:reg:accept')
+        await self.send('подарок')
+        await self.send('орехи')
+        self.assertEqual(self.store.count(), 1)
+        self.assertIsNone(self.store.participant(10)['withdrawn_at'])
+
+    async def test_withdrawal_confirmation_cannot_run_after_draw(self):
+        for user in (10, 11):
+            self.store.save_profile(user, f'user{user}', 'wishes', '')
+        await self.click('1:reg:leave', user_id=10)
+        confirmation = len(self.session.sent)
+        self.assertEqual(self.store.draw(datetime.now(timezone.utc)), 'ok')
+        await self.click('1:reg:leave:confirm', user_id=10, message_id=confirmation)
+        self.assertIn('только до жеребьёвки', self.session.sent[-1].text)
+        self.assertEqual(self.store.count(), 2)
+        self.assertIsNone(self.store.participant(10)['withdrawn_at'])
+        await self.send('/menu', user_id=10)
+        callbacks = [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertNotIn('1:reg:leave', callbacks)
+        await self.click('1:reg:leave', user_id=10)
+        self.assertIn('только до жеребьёвки', self.session.sent[-1].text)
+
+    async def test_anonymous_photo_chat_in_both_directions(self):
+        for user in (1, 2, 3):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.store.draw(datetime.now(timezone.utc))
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        recipient = edge['recipient_id']
+        photos = [PhotoSize(file_id='small', file_unique_id='s', width=1, height=1),
+                  PhotoSize(file_id='large', file_unique_id='l', width=10, height=10)]
+        await self.click(f"1:chat:recipient:{edge['id']:x}", user_id=1)
+        self.assertIn('фото', self.session.sent[-1].text)
+        before = len(self.session.sent)
+        await self.send(None, user_id=1, photo=photos, caption='  Привет *мир*  ')
+        sent = [m for m in self.session.sent[before:] if isinstance(m, SendPhoto)]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0].chat_id, sent[0].photo), (recipient, 'large'))
+        self.assertEqual(sent[0].caption, '🎅 Сообщение от твоего Санты\n\nПривет *мир*')
+        self.assertIsNone(sent[0].parse_mode)
+        self.assertIsNone(sent[0].caption_entities)
+        callbacks = [b.callback_data for row in sent[0].reply_markup.inline_keyboard for b in row]
+        self.assertIn(f"1:chat:santa:{edge['id']:x}", callbacks)
+        self.assertEqual(self.session.sent[-1].text, 'Сообщение отправлено')
+        await self.click(f"1:chat:santa:{edge['id']:x}", user_id=recipient)
+        before = len(self.session.sent)
+        await self.send(None, user_id=recipient, photo=photos)
+        sent = [m for m in self.session.sent[before:] if isinstance(m, SendPhoto)]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0].chat_id, sent[0].caption), (1, '🎁 Сообщение от твоего получателя'))
+        callbacks = [b.callback_data for row in sent[0].reply_markup.inline_keyboard for b in row]
+        self.assertIn(f"1:chat:recipient:{edge['id']:x}", callbacks)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ticket_messages').fetchone()[0], 0)
+
+    async def test_chat_photo_limits_forwarding_albums_and_retry(self):
+        for user in (1, 2, 3):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.store.draw(datetime.now(timezone.utc))
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        photo = [PhotoSize(file_id='photo', file_unique_id='p', width=1, height=1)]
+        origin = MessageOriginHiddenUser(type='hidden_user', date=datetime.now(timezone.utc), sender_user_name='X')
+        await self.click(f"1:chat:recipient:{edge['id']:x}", user_id=1)
+        before = len(self.session.sent)
+        await self.send(None, user_id=1, photo=photo, forward_origin=origin)
+        await self.send(None, user_id=1, photo=photo, media_group_id='album')
+        await self.send(None, user_id=1, photo=photo, caption='x' * 951)
+        await self.send(None, user_id=1, photo=photo, caption='😀' * 476)
+        self.assertFalse(any(isinstance(m, SendPhoto) for m in self.session.sent[before:]))
+        self.session.fail_target = edge['recipient_id']
+        await self.send(None, user_id=1, photo=photo, caption='x' * 950)
+        self.assertIn('Не удалось отправить', self.session.sent[-1].text)
+        self.session.fail_target = None
+        await self.send(None, user_id=1, photo=photo, caption='😀' * 475)
+        self.assertEqual(self.session.sent[-1].text, 'Сообщение отправлено')
+        await self.click(f"1:chat:recipient:{edge['id']:x}", user_id=1)
+        await self.send(None, user_id=1, photo=photo, caption='x' * 950)
+        self.assertEqual(self.session.sent[-1].text, 'Сообщение отправлено')
+
+    async def test_chat_photo_rejected_after_assignment_changes(self):
+        now = datetime.now(timezone.utc)
+        for user in (1, 2, 3):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.store.draw(now)
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        await self.click(f"1:chat:recipient:{edge['id']:x}", user_id=1)
+        self.assertTrue(self.store.exclude(edge['recipient_id'], 'rules', 1, now))
+        before = len(self.session.sent)
+        await self.send(None, user_id=1, photo=[PhotoSize(file_id='photo', file_unique_id='p', width=1, height=1)])
+        self.assertFalse(any(isinstance(m, SendPhoto) for m in self.session.sent[before:]))
+        self.assertIn('Назначения нет', self.session.sent[-1].text)
+
     async def test_moderator_ban_request_by_username_and_admin_approval(self):
         self.store.save_profile(10, 'target10', '', '')
         self.store.db.execute('INSERT INTO moderators(user_id) VALUES (2)')
@@ -511,7 +638,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:reg:accept', message_id=consent_id)
         wishes_id = len(self.session.sent)
         await self.send('x' * 801)
-        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        self.assertEqual(self.session.sent[-1].text, 'Расскажи о своих пожеланиях.')
         await self.click('1:reg:skip:wishes', message_id=wishes_id)
         await self.send('книга')
         await self.click('1:reg:skip:exclusions')
@@ -529,16 +656,16 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.count(), 0)
         await self.send('/start join_1_abcdefghijklmnop')
         await self.click('1:reg:accept')
-        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        self.assertEqual(self.session.sent[-1].text, 'Расскажи о своих пожеланиях.')
         await self.send('  книга  ')
-        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        self.assertEqual(self.session.sent[-1].text, 'Что не стоит дарить? Например, сладости, печенье или любая еда.')
         await self.send('  печенье  ')
         self.assertEqual(self.store.participant(10)['wishes'], 'книга')
         self.assertEqual(self.store.participant(10)['exclusions'], 'печенье')
         await self.click('1:reg:edit')
-        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        self.assertEqual(self.session.sent[-1].text, 'Расскажи о своих пожеланиях.')
         await self.send('новое')
-        self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        self.assertEqual(self.session.sent[-1].text, 'Что не стоит дарить? Например, сладости, печенье или любая еда.')
         await self.send('еда')
         self.assertEqual(self.store.participant(10)['exclusions'], 'еда')
 

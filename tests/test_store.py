@@ -31,6 +31,9 @@ class StoreTests(unittest.TestCase):
             path = os.path.join(directory, 'legacy.sqlite3')
             db = sqlite3.connect(path)
             db.executescript('''
+                CREATE TABLE participants (user_id INTEGER PRIMARY KEY, username TEXT NOT NULL, wishes TEXT NOT NULL,
+                    exclusions TEXT NOT NULL, blocked_at TEXT, block_reason TEXT);
+                INSERT INTO participants VALUES (9, 'legacy', 'Пожелание', 'Еда', NULL, NULL);
                 CREATE TABLE tickets (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, subject_id INTEGER NOT NULL,
                     subject_token TEXT NOT NULL UNIQUE, reason TEXT NOT NULL, created_at TEXT NOT NULL, closed_at TEXT);
                 CREATE TABLE ticket_messages (id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
@@ -49,6 +52,8 @@ class StoreTests(unittest.TestCase):
                 self.assertIsNone(ticket['photo_file_id'])
                 self.assertEqual(message['body'], 'Старый ответ')
                 self.assertIn('ban_request_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
+                self.assertIsNone(store.participant(9)['withdrawn_at'])
+                self.assertEqual(store.participant(9)['wishes'], 'Пожелание')
                 self.assertIsNone(message['photo_file_id'])
                 self.assertTrue(store.create_ticket('request', 91, 91, '', 1, now, photo_file_id='initial-photo'))
                 self.assertTrue(store.reply_ticket(1, 1, 1, 'staff', 'Фото', 1, now, photo_file_id='reply-photo'))
@@ -62,6 +67,46 @@ class StoreTests(unittest.TestCase):
                                  ['ticket_staff_photo', 'ticket_staff'])
             finally:
                 store.close()
+
+    def test_withdrawal_preserves_moderation_and_excludes_player_from_draw(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        store = GameStore(':memory:')
+        try:
+            for user in (10, 11, 12):
+                self.assertTrue(store.save_profile(user, f'user{user}', 'wishes', 'exclusions'))
+            store.db.execute('INSERT INTO moderators(user_id) VALUES (9)')
+            store.db.commit()
+            self.assertEqual(store.request_ban(9, 1, 10, 'rules', 1, now), 'created')
+            self.assertTrue(store.create_ticket('request', 10, 10, 'Вопрос', 1, now))
+            self.assertFalse(store.withdraw(10, 2, now))
+            self.assertTrue(store.withdraw(10, 1, now))
+            self.assertFalse(store.withdraw(10, 1, now))
+            self.assertEqual(store.count(), 2)
+            self.assertEqual((store.participant(10)['wishes'], store.participant(10)['exclusions']), ('', ''))
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 1)
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM ban_requests WHERE resolved_at IS NULL').fetchone()[0], 1)
+            self.assertEqual(store.draw(now), 'ok')
+            self.assertEqual({row['santa_id'] for row in store.db.execute('SELECT * FROM assignments')}, {11, 12})
+            self.assertFalse(store.withdraw(11, 1, now))
+            self.assertFalse(store.save_profile(10, 'user10', 'new', ''))
+        finally:
+            store.close()
+
+    def test_withdrawn_participant_can_rejoin_unless_blocked(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        store = GameStore(':memory:')
+        try:
+            self.assertTrue(store.save_profile(10, 'user10', 'old', ''))
+            self.assertTrue(store.withdraw(10, 1, now))
+            self.assertTrue(store.save_profile(10, 'user10', 'new', ''))
+            self.assertIsNone(store.participant(10)['withdrawn_at'])
+            self.assertEqual(store.count(), 1)
+            self.assertTrue(store.withdraw(10, 1, now))
+            self.assertTrue(store.exclude(10, 'rules', 1, now))
+            self.assertFalse(store.save_profile(10, 'user10', 'new', ''))
+            self.assertEqual(store.count(), 0)
+        finally:
+            store.close()
 
     def test_profiles_and_phase(self):
         store = GameStore(':memory:')

@@ -13,7 +13,6 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPrevie
 GIFT_BUDGET = ('Минимальный бюджет подарка — 500 ₽. Верхнего лимита нет, но не стоит дарить '
                'слишком дорогой подарок или рассчитывать получить подарок намного дороже минимальной суммы. '
                'Главное — сделать человеку приятно и подарить новогоднее настроение!')
-GUIDANCE = 'Пожелания — ориентир, а не требование купить конкретную вещь.'
 ANONYMITY_REMINDER = ('🔒 Чтобы не раскрыть личность, не указывай имена, ники и контакты '
                       'и проверь, нет ли личных данных на фото или в его метаданных. '
                       'По содержанию текста и фото всё равно могут догадаться, кто ты.')
@@ -21,7 +20,8 @@ GAME_GUIDE = (
     '*🎄 Как играть в bitSanta*\n\n'
     '*1. Регистрация*\n'
     'Нажми «🎄 Участвовать», введи токен от организатора и заполни пожелания и стоп-лист. '
-    'Регистрируясь, ты обещаешь подготовить подарок; при чрезвычайной ситуации сразу сообщи организатору.\n\n'
+    'До жеребьёвки можно выйти из игры через меню и при желании зарегистрироваться снова. '
+    'После жеребьёвки ты обещаешь подготовить подарок; при чрезвычайной ситуации сразу сообщи организатору.\n\n'
     + GIFT_BUDGET + '\n\n'
     '*2. Жеребьёвка*\n'
     'Организатор запускает жеребьёвку, когда соберутся участники. Бот покажет тебе одного получателя '
@@ -29,7 +29,7 @@ GAME_GUIDE = (
     'но тогда они смогут догадаться, кто кому дарит подарок.\n\n'
     '*3. Подготовка и передача подарка*\n'
     'Учитывай пожелания и стоп-лист. Когда подарок готов, отметь это в карточке получателя. '
-    'Напиши получателю или своему Санте через бот и договоритесь о передаче. Не пиши напрямую. '
+    'Напиши получателю или своему Санте через бот и договоритесь о передаче; можно отправить фото. Не пиши напрямую. '
     'После встречи получатель нажимает «✅ Подарок получен». При желании Санта может раскрыть свой ник; '
     'отменить раскрытие нельзя.\n\n'
     '*4. Завершение*\n'
@@ -290,10 +290,11 @@ def make_router(store, settings, bot_username, lock=None):
         participant = store.participant(user_id)
         game = store.game()
         rows = []
-        if participant is None:
+        if participant is None or (participant['withdrawn_at'] is not None and participant['blocked_at'] is None):
             rows.append([('🎄 Участвовать', 'reg:join')])
         elif participant['blocked_at'] is None and game['drawn_at'] is None:
             rows.append([('✏️ Изменить пожелания', 'reg:edit')])
+            rows.append([('🚪 Выйти из игры', 'reg:leave')])
         rows.extend([[('📘 Как играть', 'guide')],
                      [('📜 Правила', 'rules')],
                      [('🆘 Поддержка', 'support')],
@@ -332,12 +333,12 @@ def make_router(store, settings, bot_username, lock=None):
 
     async def field(message, form):
         label = 'Расскажи о своих пожеланиях.' if form['stage'] == 'wishes' else 'Что не стоит дарить? Например, сладости, печенье или любая еда.'
-        sent = await _answer(message, f'{GIFT_BUDGET}\n\n{GUIDANCE}\n\n{label}', reply_markup=keyboard([
+        sent = await _answer(message, label, reply_markup=keyboard([
             [('➖ Ничего не указывать', 'reg:skip:' + form['stage'])], [('↩️ В меню', 'menu')]]))
         form['message_id'] = sent.message_id
 
     async def registration_consent(message, user_id):
-        sent = await _answer(message, 'Регистрируясь, ты обязуешься не выбывать из игры и подготовить подарок для своего получателя. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GIFT_BUDGET, reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
+        sent = await _answer(message, 'Регистрируясь, ты обязуешься не выбывать из игры после жеребьёвки и подготовить подарок для своего получателя. До жеребьёвки можно выйти через меню. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GIFT_BUDGET, reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
         forms[user_id] = {'stage': 'consent', 'message_id': sent.message_id}
 
     @router.message(CommandStart())
@@ -345,7 +346,7 @@ def make_router(store, settings, bot_username, lock=None):
         user = message.from_user.id
         forms.pop(user, None)
         participant = store.participant(user)
-        if participant is None:
+        if participant is None or (participant['withdrawn_at'] is not None and participant['blocked_at'] is None):
             await game_guide(message)
         parts = (message.text or '').split(maxsplit=1)
         if len(parts) == 2:
@@ -354,7 +355,7 @@ def make_router(store, settings, bot_username, lock=None):
             valid = (hmac.compare_digest(argument, expected.encode()) or
                      hmac.compare_digest(argument, settings.invite_code.encode()))
             if valid:
-                if participant is None and store.game()['drawn_at'] is None:
+                if (participant is None or (participant['withdrawn_at'] is not None and participant['blocked_at'] is None)) and store.game()['drawn_at'] is None:
                     await registration_consent(message, user)
                 else:
                     await menu(message, user)
@@ -1051,7 +1052,7 @@ def make_router(store, settings, bot_username, lock=None):
             forms[user] = {'stage': 'chat', 'edge_id': edge_id, 'role': role,
                            'round_id': store.game()['round_id']}
             target = 'получателю' if role == 'recipient' else 'твоему Санте'
-            await _answer(query.message, f'Напиши сообщение {target}. Не вставляй имя или контакты, если нужна анонимность.',
+            await _answer(query.message, f'Отправь сообщение или одно фото {target}. Не указывай имя или контакты и проверь фото на личные данные, если нужна анонимность.',
                                        reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
         elif key == 'stats':
             forms.pop(user, None)
@@ -1059,6 +1060,28 @@ def make_router(store, settings, bot_username, lock=None):
         elif key == 'rules':
             forms.pop(user, None)
             await _answer(query.message, GIFT_BUDGET + '\n\nУчитывай пожелания и не дари то, что есть в стоп-листе. Не пиши получателю напрямую: для общения и передачи подарка пользуйся ботом.')
+        elif key == 'reg:leave':
+            forms.pop(user, None)
+            participant = store.participant(user)
+            if (store.game()['drawn_at'] is not None or participant is None
+                    or participant['blocked_at'] is not None or participant['withdrawn_at'] is not None):
+                await _answer(query.message, 'Выйти из игры можно только до жеребьёвки, пока ты участвуешь.')
+                return
+            sent = await _answer(query.message, 'Выйти из игры? Пожелания и стоп-лист будут удалены. До жеребьёвки можно зарегистрироваться снова.',
+                                 reply_markup=keyboard([[('🚪 Да, выйти', 'reg:leave:confirm')], [('↩️ В меню', 'menu')]]))
+            forms[user] = {'stage': 'leave_confirm', 'message_id': sent.message_id, 'round_id': store.game()['round_id']}
+        elif key == 'reg:leave:confirm':
+            form = forms.get(user, {})
+            if form.get('stage') != 'leave_confirm' or form.get('message_id') != query.message.message_id:
+                return
+            forms.pop(user, None)
+            async with lock:
+                changed = store.withdraw(user, form['round_id'], datetime.now(timezone.utc))
+            if changed:
+                await _answer(query.message, 'Ты вышел из игры. До жеребьёвки можно зарегистрироваться снова.')
+                await menu(query.message, user)
+            else:
+                await _answer(query.message, 'Выйти из игры можно только до жеребьёвки, пока ты участвуешь.')
         elif (key == 'reg:accept' or key.startswith('reg:skip:')) and store.game()['drawn_at'] is not None:
             forms.pop(user, None)
             await _answer(query.message, 'Регистрация и редактирование закрыты.')
@@ -1070,10 +1093,10 @@ def make_router(store, settings, bot_username, lock=None):
             elif participant and participant['blocked_at'] is not None:
                 forms.pop(user, None)
                 await _answer(query.message, 'Ты больше не участвуешь в игре.')
-            elif key == 'reg:edit' and participant:
+            elif key == 'reg:edit' and participant and participant['withdrawn_at'] is None:
                 forms[user] = {'stage': 'wishes'}
                 await field(query.message, forms[user])
-            elif key == 'reg:join' and participant is None:
+            elif key == 'reg:join' and (participant is None or participant['withdrawn_at'] is not None):
                 forms[user] = {'stage': 'reg_token', 'round_id': store.game()['round_id']}
                 await _answer(query.message, 'Введи токен регистрации, который выдал организатор.',
                                            reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
@@ -1121,7 +1144,7 @@ def make_router(store, settings, bot_username, lock=None):
             if game['round_id'] != form['round_id'] or game['drawn_at'] is not None:
                 forms.pop(user, None)
                 await _answer(message, 'Регистрация закрыта или игра изменилась. Открой /start.')
-            elif participant is not None:
+            elif participant is not None and (participant['blocked_at'] is not None or participant['withdrawn_at'] is None):
                 await menu(message, user)
             elif not hmac.compare_digest((message.text or '').strip().encode(), settings.invite_code.encode()):
                 await _answer(message, 'Неверный токен. Попробуй ещё раз или попроси актуальный токен у организатора.')
@@ -1222,17 +1245,24 @@ def make_router(store, settings, bot_username, lock=None):
                 forms.pop(user, None)
                 await _answer(message, 'Назначения нет или игра завершена.')
                 return
-            text = (message.text or '').strip()
-            if not text or len(text) > 1500 or message.forward_origin is not None:
-                await _answer(message, 'Отправь непересланный текст длиной до 1500 символов, без вложений.')
-                return
             role = form['role']
             title = '🎅 Сообщение от твоего Санты' if role == 'recipient' else '🎁 Сообщение от твоего получателя'
             reverse = 'santa' if role == 'recipient' else 'recipient'
+            photo = message.photo[-1].file_id if message.photo else None
+            text = ((message.caption if photo else message.text) or '').strip()
+            if (message.forward_origin is not None or message.media_group_id is not None
+                    or (not photo and (not text or len(text) > 1500))
+                    or (photo and len(text) + sum(ord(char) > 0xffff for char in text) > 950)):
+                await _answer(message, 'Отправь непересланный текст до 1500 символов или одно фото с подписью до 950 символов (эмодзи могут занимать два символа). Альбомы не поддерживаются.')
+                return
+            buttons = _with_menu(store, keyboard([[('💬 Ответить', f"chat:{reverse}:{form['edge_id']:x}")]]))
             try:
-                await message.bot.send_message(target, title + '\n\n' + text, parse_mode=None,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                    reply_markup=_with_menu(store, keyboard([[('💬 Ответить', f"chat:{reverse}:{form['edge_id']:x}")]])))
+                if photo:
+                    await message.bot.send_photo(target, photo, caption=title + ('\n\n' + text if text else ''),
+                                                 parse_mode=None, reply_markup=buttons)
+                else:
+                    await message.bot.send_message(target, title + '\n\n' + text, parse_mode=None,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True), reply_markup=buttons)
             except TelegramAPIError:
                 await _answer(message, 'Не удалось отправить сообщение. Попробуй ещё раз.')
                 return
