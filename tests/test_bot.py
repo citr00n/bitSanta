@@ -474,8 +474,10 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
                  PhotoSize(file_id='large', file_unique_id='l', width=100, height=100)]
         await self.send('/support', user_id=90, username=None)
         self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+        self.assertNotIn('Администратор может видеть', self.session.sent[-1].text)
         await self.click('1:support:request', user_id=90, username=None)
         self.assertIn(ANONYMITY_REMINDER, self.session.sent[-1].text)
+        self.assertNotIn('Администратор может видеть', self.session.sent[-1].text)
         await self.send(None, user_id=90, username=None, photo=image, caption='  Подпись  ')
         ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
         self.assertEqual((ticket['reason'], ticket['photo_file_id']), ('Подпись', 'large'))
