@@ -54,6 +54,7 @@ class StoreTests(unittest.TestCase):
                 self.assertIn('ban_request_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
                 self.assertIsNone(store.participant(9)['withdrawn_at'])
                 self.assertEqual(store.participant(9)['wishes'], 'Пожелание')
+                self.assertIsNone(ticket['reporter_username'])
                 self.assertIsNone(message['photo_file_id'])
                 self.assertTrue(store.create_ticket('request', 91, 91, '', 1, now, photo_file_id='initial-photo'))
                 self.assertTrue(store.reply_ticket(1, 1, 1, 'staff', 'Фото', 1, now, photo_file_id='reply-photo'))

@@ -35,7 +35,7 @@ class GameStore:
             CREATE TABLE IF NOT EXISTS tickets (
                 id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('request','complaint')),
                 subject_id INTEGER NOT NULL, subject_token TEXT NOT NULL UNIQUE, reason TEXT NOT NULL,
-                created_at TEXT NOT NULL, closed_at TEXT, photo_file_id TEXT
+                created_at TEXT NOT NULL, closed_at TEXT, photo_file_id TEXT, reporter_username TEXT
             );
             CREATE TABLE IF NOT EXISTS ticket_messages (
                 id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
@@ -63,6 +63,7 @@ class GameStore:
         ''')
         for table, column, column_type in (('participants', 'withdrawn_at', 'TEXT'),
                                            ('tickets', 'photo_file_id', 'TEXT'),
+                                           ('tickets', 'reporter_username', 'TEXT'),
                                            ('ticket_messages', 'photo_file_id', 'TEXT'),
                                            ('outbox', 'ban_request_id', 'INTEGER')):
             columns = {row['name'] for row in self.db.execute(f'PRAGMA table_info({table})')}
@@ -187,22 +188,28 @@ class GameStore:
             self.db.rollback()
             raise
 
-    def exclude(self, user_id, reason, round_id, now):
+    def exclude(self, user_id, reason, round_id, now, ticket_id=None):
         """Exclude a participant, reconnecting affected edges only during exchange."""
         self.db.execute('BEGIN IMMEDIATE')
         try:
             game = self.game()
             person = self.participant(user_id)
-            if (game['round_id'] != round_id or person is None or person['blocked_at'] is not None
-                    or reason not in ('unavailable', 'rules')):
+            ticket = (self.db.execute('SELECT subject_id FROM tickets WHERE id=?', (ticket_id,)).fetchone()
+                      if ticket_id is not None else None)
+            if (game['round_id'] != round_id or reason not in ('unavailable', 'rules')
+                    or (ticket_id is not None and (ticket is None or ticket['subject_id'] != user_id))
+                    or (person is None and ticket is None) or (person is not None and person['blocked_at'] is not None)):
                 self.db.rollback()
                 return False
+            timestamp = now.astimezone(timezone.utc).isoformat()
+            if person is None:
+                self.db.execute('''INSERT INTO participants(user_id,username,wishes,exclusions,withdrawn_at)
+                                VALUES (?, '', '', '', ?)''', (user_id, timestamp))
             if game['drawn_at'] and not game['ended_at']:
                 incoming = self.db.execute('SELECT * FROM assignments WHERE recipient_id=?', (user_id,)).fetchone()
                 outgoing = self.db.execute('SELECT * FROM assignments WHERE santa_id=?', (user_id,)).fetchone()
             else:
                 incoming = outgoing = None
-            timestamp = now.astimezone(timezone.utc).isoformat()
             self.db.execute('UPDATE participants SET blocked_at=?, block_reason=? WHERE user_id=?',
                             (timestamp, reason, user_id))
             self.db.execute('''UPDATE ban_requests SET resolved_at=?, resolution='approved'
@@ -245,9 +252,10 @@ class GameStore:
             ticket = (self.db.execute('SELECT kind, subject_id FROM tickets WHERE id=?', (ticket_id,)).fetchone()
                       if ticket_id is not None else None)
             if (self.game()['round_id'] != round_id or moderator_id == admin_id or not moderator
-                    or person is None or person['blocked_at'] is not None or reason not in ('unavailable', 'rules')
-                    or (ticket_id is not None and
-                        (ticket is None or ticket['kind'] != 'complaint' or ticket['subject_id'] != target_id))):
+                    or reason not in ('unavailable', 'rules')
+                    or (person is not None and person['blocked_at'] is not None)
+                    or (ticket_id is not None and (ticket is None or ticket['subject_id'] != target_id))
+                    or (person is None and ticket is None)):
                 self.db.rollback()
                 return 'unavailable'
             if self.db.execute('SELECT 1 FROM ban_requests WHERE target_id=? AND resolved_at IS NULL',
@@ -255,6 +263,9 @@ class GameStore:
                 self.db.rollback()
                 return 'pending'
             timestamp = now.astimezone(timezone.utc).isoformat()
+            if person is None:
+                self.db.execute('''INSERT INTO participants(user_id,username,wishes,exclusions,withdrawn_at)
+                                VALUES (?, '', '', '', ?)''', (target_id, timestamp))
             request = self.db.execute('''INSERT INTO ban_requests(target_id,ticket_id,reason,created_at)
                                       VALUES (?,?,?,?)''', (target_id, ticket_id, reason, timestamp))
             self.db.execute('''INSERT INTO outbox(target_id,kind,ban_request_id,not_before)
@@ -279,7 +290,7 @@ class GameStore:
             self.db.rollback()
             raise
 
-    def create_ticket(self, kind, subject_id, reporter_id, body, round_id, now, edge_id=None, role=None, photo_file_id=None):
+    def create_ticket(self, kind, subject_id, reporter_id, body, round_id, now, edge_id=None, role=None, photo_file_id=None, reporter_username=None):
         self.db.execute('BEGIN IMMEDIATE')
         try:
             valid = self.game()['round_id'] == round_id
@@ -297,10 +308,10 @@ class GameStore:
             if not valid:
                 self.db.rollback()
                 return False
-            self.db.execute('''INSERT INTO tickets(kind,subject_id,subject_token,reason,created_at,photo_file_id)
-                            VALUES (?,?,?,?,?,?)''',
+            self.db.execute('''INSERT INTO tickets(kind,subject_id,subject_token,reason,created_at,photo_file_id,reporter_username)
+                            VALUES (?,?,?,?,?,?,?)''',
                             (kind, subject_id, secrets.token_urlsafe(12), body,
-                             now.astimezone(timezone.utc).isoformat(), photo_file_id))
+                             now.astimezone(timezone.utc).isoformat(), photo_file_id, reporter_username))
             self.db.commit()
             return True
         except BaseException:

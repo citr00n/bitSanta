@@ -15,7 +15,8 @@ GIFT_BUDGET = ('Минимальный бюджет подарка — 500 ₽. 
                'Главное — сделать человеку приятно и подарить новогоднее настроение!')
 ANONYMITY_REMINDER = ('🔒 Чтобы не раскрыть личность, не указывай имена, ники и контакты '
                       'и проверь, нет ли личных данных на фото или в его метаданных. '
-                      'По содержанию текста и фото всё равно могут догадаться, кто ты.')
+                      'По содержанию текста и фото всё равно могут догадаться, кто ты. '
+                      'Администратор может видеть ники автора и адресата тикета; модераторы их не видят.')
 GAME_GUIDE = (
     '*🎄 Как играть в bitSanta*\n\n'
     '*1. Регистрация*\n'
@@ -38,6 +39,7 @@ GAME_GUIDE = (
     '*5. Помощь и жалобы*\n'
     'В «🆘 Поддержка» можно отправить обращение или жалобу. На обращение модерация ответит тебе; '
     'при ответе на жалобу сообщение получит тот участник, на которого она подана. '
+    'Администратор может видеть ники автора и адресата тикета, модераторы их не видят. '
     'Модераторы могут попросить администратора исключить участника. '
     'Не раскрывай личные данные в тексте и на фото: по содержанию могут догадаться, кто ты.\n\n'
     '*6. Исключение участника*\n'
@@ -163,20 +165,20 @@ def exclusion_card(store, row):
 
 
 def ban_request_card(store, request_id):
-    request = store.db.execute('''SELECT r.*, p.username FROM ban_requests r
-        JOIN participants p ON p.user_id=r.target_id
+    request = store.db.execute('''SELECT r.*, p.username, t.kind AS ticket_kind FROM ban_requests r
+        JOIN participants p ON p.user_id=r.target_id LEFT JOIN tickets t ON t.id=r.ticket_id
         WHERE r.id=? AND r.resolved_at IS NULL AND p.blocked_at IS NULL''', (request_id,)).fetchone()
     if not request:
         return None
     prefix = f"{store.game()['round_id']:x}:"
-    target = (f"по жалобе №{request['ticket_id']}" if request['ticket_id'] is not None
+    target = (f"по {'жалобе' if request['ticket_kind'] == 'complaint' else 'обращению'} №{request['ticket_id']}" if request['ticket_id'] is not None
               else f"участника @{request['username']}")
     reason = ('нарушение правил' if request['reason'] == 'rules'
               else 'не может получить или вручить подарок')
     buttons = [[InlineKeyboardButton(text='Рассмотреть', callback_data=f"{prefix}admin:ban:req:{request['id']}")],
                [InlineKeyboardButton(text='Отклонить', callback_data=f"{prefix}admin:ban:reject:{request['id']}")]]
     if request['ticket_id'] is not None:
-        buttons.insert(0, [InlineKeyboardButton(text='Открыть жалобу',
+        buttons.insert(0, [InlineKeyboardButton(text='Открыть тикет',
             callback_data=f"{prefix}mod:view:{request['ticket_id']}")])
     return (f'🚫 Модератор просит исключить {target}.\nПричина: {reason}.',
             InlineKeyboardMarkup(inline_keyboard=buttons))
@@ -474,7 +476,7 @@ def make_router(store, settings, bot_username, lock=None):
         requests = store.db.execute('''SELECT r.id, r.ticket_id, p.username FROM ban_requests r
             JOIN participants p ON p.user_id=r.target_id
             WHERE r.resolved_at IS NULL ORDER BY r.id LIMIT 11 OFFSET ?''', (page * 10,)).fetchall()
-        rows = [[((f"Жалоба №{r['ticket_id']}" if r['ticket_id'] is not None else '@' + r['username']),
+        rows = [[((f"Тикет №{r['ticket_id']}" if r['ticket_id'] is not None else '@' + r['username']),
                   f"admin:ban:show:{r['id']}")] for r in requests[:10]]
         nav = []
         if page:
@@ -526,14 +528,30 @@ def make_router(store, settings, bot_username, lock=None):
         else:
             rows.extend([[('Ответить в диалог', f"mod:reply:{ticket['id']}")],
                          [('Закрыть', f"mod:close:{ticket['id']}")]])
-        if user_id == settings.admin_id and ticket['kind'] == 'complaint':
+        if user_id == settings.admin_id:
             rows.append([('🚫 Исключить участника', f"admin:ban:t:{ticket['id']}")])
-        elif ticket['kind'] == 'complaint':
+        else:
             rows.append([('🚫 Запросить исключение', f"mod:ban:t:{ticket['id']}")])
         rows.append([('↩️ К тикетам', 'mod:list:o:0')])
         if ticket['photo_file_id']:
             await _show_ticket_photo(message, ticket['photo_file_id'])
-        await _answer(message, f"Тикет №{ticket['id']}\n{label}\n{state}\n\n{ticket['reason']}\n\n{ANONYMITY_REMINDER}",
+        identity = ''
+        if user_id == settings.admin_id:
+            reporter = '@' + ticket['reporter_username'] if ticket['reporter_username'] else None
+            person = store.participant(ticket['subject_id'])
+            subject = '@' + person['username'] if person and person['username'] else None
+            if subject is None and (ticket['kind'] == 'complaint' or reporter is None):
+                try:
+                    chat = await message.bot.get_chat(ticket['subject_id'])
+                    subject = '@' + chat.username if chat.username else None
+                except TelegramAPIError:
+                    pass
+            if ticket['kind'] == 'request':
+                identity = f"\nАвтор: {reporter or subject or 'ник неизвестен или не установлен'}"
+            else:
+                identity = (f"\nАвтор жалобы: {reporter or 'ник неизвестен или не установлен'}"
+                            f"\nЖалоба на: {subject or 'ник неизвестен или не установлен'}")
+        await _answer(message, f"Тикет №{ticket['id']}\n{label}\n{state}{identity}\n\n{ticket['reason']}\n\n{ANONYMITY_REMINDER}",
                              reply_markup=keyboard(rows))
 
     def subject_ticket(token, user):
@@ -597,9 +615,9 @@ def make_router(store, settings, bot_username, lock=None):
         rows.append([('↩️ Назад', f"mod:view:{ticket['id']}" if staff else f"tk:v:{ticket['subject_token']}")])
         await _answer(message, text, reply_markup=keyboard(rows))
 
-    async def ban_reason_screen(message, admin_id, person, label):
+    async def ban_reason_screen(message, admin_id, person, label, ticket_id=None):
         forms[admin_id] = {'stage': 'ban_reason', 'target_id': person['user_id'], 'label': label,
-                           'round_id': store.game()['round_id']}
+                           'ticket_id': ticket_id, 'round_id': store.game()['round_id']}
         await _answer(message, f'Исключить {label}? Выбери причину.', reply_markup=keyboard([
             [('Не может получить или вручить подарок', 'admin:ban:reason:unavailable')],
             [('Нарушение правил', 'admin:ban:reason:rules')], [('↩️ В меню', 'menu')]]))
@@ -702,12 +720,13 @@ def make_router(store, settings, bot_username, lock=None):
                         return
                 except ValueError:
                     return
-                ticket = store.db.execute("SELECT * FROM tickets WHERE id=? AND kind='complaint'", (ticket_id,)).fetchone()
+                ticket = store.db.execute('SELECT * FROM tickets WHERE id=?', (ticket_id,)).fetchone()
                 person = store.participant(ticket['subject_id']) if ticket else None
-                if not person or person['blocked_at'] is not None:
+                if ticket is None or (person is not None and person['blocked_at'] is not None):
                     await _answer(query.message, 'Запрос недоступен или участник не найден.')
                     return
-                await moderator_ban_reason_screen(query.message, user, person, f'адресата тикета №{ticket_id}', ticket_id)
+                await moderator_ban_reason_screen(query.message, user, person or {'user_id': ticket['subject_id']},
+                                                  f'адресата тикета №{ticket_id}', ticket_id)
             elif key.startswith('mod:ban:reason:'):
                 form = forms.get(user, {})
                 reason = key.removeprefix('mod:ban:reason:')
@@ -828,7 +847,7 @@ def make_router(store, settings, bot_username, lock=None):
                     return
                 label = (f"адресата тикета №{request['ticket_id']}" if request['ticket_id'] is not None
                          else '@' + person['username'])
-                await ban_reason_screen(query.message, user, person, label)
+                await ban_reason_screen(query.message, user, person, label, request['ticket_id'])
         elif key.startswith('admin:ban:t:') and user == settings.admin_id:
             try:
                 ticket_id = int(key.removeprefix('admin:ban:t:'))
@@ -836,12 +855,13 @@ def make_router(store, settings, bot_username, lock=None):
                     return
             except ValueError:
                 return
-            ticket = store.db.execute("SELECT * FROM tickets WHERE id=? AND kind='complaint'", (ticket_id,)).fetchone()
+            ticket = store.db.execute('SELECT * FROM tickets WHERE id=?', (ticket_id,)).fetchone()
             person = store.participant(ticket['subject_id']) if ticket else None
-            if not person or person['blocked_at'] is not None:
+            if ticket is None or (person is not None and person['blocked_at'] is not None):
                 await _answer(query.message, 'Исключение недоступно или участник не найден.')
                 return
-            await ban_reason_screen(query.message, user, person, f'адресата тикета №{ticket_id}')
+            await ban_reason_screen(query.message, user, person or {'user_id': ticket['subject_id']},
+                                    f'адресата тикета №{ticket_id}', ticket_id)
         elif key == 'admin:menu' and user == settings.admin_id:
             forms.pop(user, None)
             await admin_menu(query.message)
@@ -945,7 +965,7 @@ def make_router(store, settings, bot_username, lock=None):
             forms.pop(user, None)
             async with lock:
                 changed = store.exclude(form['target_id'], form['reason'], form['round_id'],
-                                        datetime.now(timezone.utc))
+                                        datetime.now(timezone.utc), form.get('ticket_id'))
             await _answer(query.message, 'Участник исключён.' if changed else 'Исключение недоступно или участник не найден.')
         elif key == 'admin:draw' and user == settings.admin_id:
             forms.pop(user, None)
@@ -1190,7 +1210,8 @@ def make_router(store, settings, bot_username, lock=None):
             now = datetime.now(timezone.utc)
             if form['stage'] == 'ticket_new':
                 saved = store.create_ticket(form['kind'], form['subject_id'], user, text,
-                    form['round_id'], now, form.get('edge_id'), form.get('role'), photo_file_id=photo_file_id)
+                    form['round_id'], now, form.get('edge_id'), form.get('role'), photo_file_id=photo_file_id,
+                    reporter_username=message.from_user.username)
                 answer = ('Обращение сохранено' if form['kind'] == 'request' else 'Жалоба сохранена') if saved else 'Проверь адресата и выбери его заново или отправь обращение.'
             else:
                 saved = store.reply_ticket(form['ticket_id'], user, settings.admin_id, form['side'],

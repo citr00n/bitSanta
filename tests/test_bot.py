@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
-from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
+from aiogram.methods import AnswerCallbackQuery, GetChat, SendMessage, SendPhoto
 from aiogram.types import Update, Message, Chat, User, CallbackQuery, Contact, MessageOriginHiddenUser, PhotoSize
 
 from bitsanta.bot import ANONYMITY_REMINDER, make_router, GIFT_BUDGET, process_cycle
@@ -20,6 +20,8 @@ class Session(BaseSession):
         super().__init__()
         self.sent = []
         self.fail_target = None
+        self.usernames = {}
+        self.fail_get_chat = False
 
     async def close(self):
         pass
@@ -28,6 +30,10 @@ class Session(BaseSession):
         self.sent.append(method)
         if isinstance(method, AnswerCallbackQuery):
             return True
+        if isinstance(method, GetChat):
+            if self.fail_get_chat:
+                raise TelegramNetworkError(method=method, message='offline')
+            return Chat(id=method.chat_id, type='private', username=self.usernames.get(method.chat_id))
         if isinstance(method, (SendMessage, SendPhoto)) and method.chat_id == self.fail_target:
             raise TelegramNetworkError(method=method, message='offline')
         if isinstance(method, SendMessage):
@@ -59,6 +65,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def send(self, text, username='alice', user_id=10, **extra):
         self.n += 1
+        self.session.usernames[user_id] = username
         user = User(id=user_id, is_bot=False, first_name='A', username=username)
         msg = Message(message_id=self.n, date=datetime.now(timezone.utc), chat=Chat(id=user_id, type='private'), from_user=user, text=text, **extra)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, message=msg))
@@ -69,6 +76,99 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         msg = Message(message_id=message_id or len(self.session.sent), date=datetime.now(timezone.utc), chat=Chat(id=user_id, type='private'), text='screen')
         query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
+
+    async def test_admin_sees_ticket_usernames_but_moderator_does_not(self):
+        self.store.save_profile(11, 'target11', '', '')
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (2)')
+        self.store.db.commit()
+        await self.click('1:support:request', user_id=90, username='requester')
+        await self.send('Вопрос', user_id=90, username='requester')
+        request = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        await self.click(f"1:mod:view:{request['id']}", user_id=2)
+        self.assertNotIn('@requester', self.session.sent[-1].text)
+        self.assertIn(f"1:mod:ban:t:{request['id']}", [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row])
+        await self.click(f"1:mod:view:{request['id']}", user_id=1)
+        self.assertIn('Автор: @requester', self.session.sent[-1].text)
+        self.assertIn(f"1:admin:ban:t:{request['id']}", [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row])
+        await self.click('1:support:complaint:other', user_id=10, username='reporter')
+        await self.send('@target11', user_id=10, username='reporter')
+        await self.send('Жалоба', user_id=10, username='reporter')
+        complaint = self.store.db.execute("SELECT * FROM tickets WHERE kind='complaint'").fetchone()
+        await self.click(f"1:mod:view:{complaint['id']}", user_id=2)
+        self.assertNotIn('@reporter', self.session.sent[-1].text)
+        self.assertNotIn('@target11', self.session.sent[-1].text)
+        await self.click(f"1:mod:view:{complaint['id']}", user_id=1)
+        self.assertIn('Автор жалобы: @reporter', self.session.sent[-1].text)
+        self.assertIn('Жалоба на: @target11', self.session.sent[-1].text)
+        before = len(self.session.sent)
+        await self.click(f"1:mod:view:{complaint['id']}", user_id=42)
+        self.assertFalse(any(isinstance(m, (GetChat, SendMessage)) for m in self.session.sent[before:]))
+
+    async def test_legacy_ticket_nickname_lookup_and_failure(self):
+        now = datetime.now(timezone.utc)
+        self.assertTrue(self.store.create_ticket('request', 90, 90, 'Старый вопрос', 1, now))
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        self.session.usernames[90] = 'legacyuser'
+        await self.click(f"1:mod:view:{ticket['id']}", user_id=1)
+        self.assertIn('Автор: @legacyuser', self.session.sent[-1].text)
+        self.session.fail_get_chat = True
+        await self.click(f"1:mod:view:{ticket['id']}", user_id=1)
+        self.assertIn('ник неизвестен или не установлен', self.session.sent[-1].text)
+        self.assertIn('Старый вопрос', self.session.sent[-1].text)
+
+    async def test_moderator_ban_request_from_unregistered_support(self):
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (2)')
+        self.store.db.commit()
+        await self.click('1:support:request', user_id=90, username='guest90')
+        await self.send('Вопрос', user_id=90, username='guest90')
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        await self.click(f"1:mod:ban:t:{ticket['id']}", user_id=2)
+        self.assertNotIn('@guest90', self.session.sent[-1].text)
+        await self.click('1:mod:ban:reason:rules', user_id=2)
+        await self.click('1:mod:ban:confirm', user_id=2)
+        request = self.store.db.execute('SELECT * FROM ban_requests').fetchone()
+        self.assertEqual((request['target_id'], request['ticket_id']), (90, ticket['id']))
+        self.assertEqual(self.store.count(), 0)
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc) + timedelta(seconds=1))
+        notification = next(m for m in self.session.sent[before:] if isinstance(m, SendMessage))
+        self.assertEqual(notification.chat_id, 1)
+        self.assertIn(f"обращению №{ticket['id']}", notification.text)
+        await self.click(f"1:admin:ban:reject:{request['id']}", user_id=1)
+        await self.send('/start join_1_abcdefghijklmnop', user_id=90, username='guest90')
+        await self.click('1:reg:accept', user_id=90, username='guest90')
+        await self.send('книга', user_id=90, username='guest90')
+        await self.send('еда', user_id=90, username='guest90')
+        self.assertEqual(self.store.count(), 1)
+        await self.click('1:support:request', user_id=92, username='guest92')
+        await self.send('Другое обращение', user_id=92, username='guest92')
+        second = self.store.db.execute('SELECT * FROM tickets WHERE subject_id=92').fetchone()
+        await self.click(f"1:mod:ban:t:{second['id']}", user_id=2)
+        await self.click('1:mod:ban:reason:rules', user_id=2)
+        await self.click('1:mod:ban:confirm', user_id=2)
+        pending = self.store.db.execute('SELECT * FROM ban_requests WHERE resolved_at IS NULL').fetchone()
+        await self.click(f"1:admin:ban:req:{pending['id']}", user_id=1)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        await self.click('1:admin:ban:confirm', user_id=1)
+        self.assertIsNotNone(self.store.participant(92)['blocked_at'])
+        self.assertEqual(self.store.db.execute('SELECT resolution FROM ban_requests WHERE id=?', (pending['id'],)).fetchone()[0], 'approved')
+        self.assertEqual(self.store.count(), 1)
+
+    async def test_admin_bans_unregistered_support_author(self):
+        await self.click('1:support:request', user_id=91, username='guest91')
+        await self.send('Вопрос', user_id=91, username='guest91')
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        await self.click(f"1:admin:ban:t:{ticket['id']}", user_id=1)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        await self.click('1:admin:ban:confirm', user_id=1)
+        self.assertIsNotNone(self.store.participant(91)['blocked_at'])
+        self.assertEqual(self.store.count(), 0)
+        await self.send('/start join_1_abcdefghijklmnop', user_id=91, username='guest91')
+        await self.click('1:reg:join', user_id=91, username='guest91')
+        self.assertIn('больше не участвуешь', self.session.sent[-1].text)
+        await self.send('/support', user_id=91, username='guest91')
+        self.assertIn('Выбери тип обращения', self.session.sent[-1].text)
 
     async def test_withdrawal_confirmation_and_reregistration(self):
         self.store.save_profile(10, 'alice', 'книга', 'печенье')
