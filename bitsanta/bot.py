@@ -200,10 +200,16 @@ def make_router(store, settings, bot_username, lock=None):
 
     async def menu(message, user_id):
         forms.pop(user_id, None)
-        rows = [[('🎄 Участвовать', 'reg:join')], [('✏️ Изменить пожелания', 'reg:edit')],
-                [('📜 Правила', 'rules')], [('📊 Статистика', 'stats'), ('🆘 Поддержка', 'support')]]
-        rows.append([('💬 Сообщения модерации', 'tk:list:0')])
         participant = store.participant(user_id)
+        game = store.game()
+        rows = []
+        if participant is None:
+            rows.append([('🎄 Участвовать', 'reg:join')])
+        elif participant['blocked_at'] is None and game['drawn_at'] is None:
+            rows.append([('✏️ Изменить пожелания', 'reg:edit')])
+        rows.extend([[('📜 Правила', 'rules')],
+                     [('📊 Статистика', 'stats'), ('🆘 Поддержка', 'support')],
+                     [('💬 Сообщения модерации', 'tk:list:0')]])
         if participant and participant['blocked_at'] is None and store.game()['drawn_at']:
             rows.insert(0, [('🎯 Мой получатель', 'recipient')])
             rows.insert(1, [('🎁 Статус моего подарка', 'incoming')])
@@ -226,6 +232,10 @@ def make_router(store, settings, bot_username, lock=None):
             [('➖ Ничего не указывать', 'reg:skip:' + form['stage'])], [('↩️ В меню', 'menu')]]))
         form['message_id'] = sent.message_id
 
+    async def registration_consent(message, user_id):
+        sent = await message.answer('Регистрируясь, ты обязуешься не выбывать из игры и подготовить подарок для своего получателя. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GIFT_BUDGET, reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
+        forms[user_id] = {'stage': 'consent', 'message_id': sent.message_id}
+
     @router.message(CommandStart())
     async def start(message):
         user = message.from_user.id
@@ -233,11 +243,16 @@ def make_router(store, settings, bot_username, lock=None):
         parts = (message.text or '').split(maxsplit=1)
         if len(parts) == 2:
             expected = f"join_{store.game()['round_id']:x}_{settings.invite_code}"
-            if hmac.compare_digest(parts[1].encode(), expected.encode()):
-                # Preserve the invitation while opening the menu.
-                await menu(message, user)
-                forms[user] = {'stage': 'invite'}
+            argument = parts[1].encode()
+            valid = (hmac.compare_digest(argument, expected.encode()) or
+                     hmac.compare_digest(argument, settings.invite_code.encode()))
+            if valid:
+                if store.participant(user) is None and store.game()['drawn_at'] is None:
+                    await registration_consent(message, user)
+                else:
+                    await menu(message, user)
                 return
+            await message.answer('Ссылка или токен недействительны. Возьми актуальные данные у организатора.')
         await menu(message, user)
 
     @router.message(Command('id'))
@@ -278,7 +293,7 @@ def make_router(store, settings, bot_username, lock=None):
         rows.append([('🎫 Жалобы и тикеты', 'mod:list:o:0')])
         if game['drawn_at'] and not game['ended_at']:
             rows.append([('🚫 Исключить участника', 'admin:ban')])
-        await message.answer(f'Участников: {store.count()}\nСтатус: {status}\n{link}', reply_markup=keyboard(rows))
+        await message.answer(f'Участников: {store.count()}\nСтатус: {status}\nТокен регистрации: {settings.invite_code}\n{link}', reply_markup=keyboard(rows))
 
     async def results_screen(message, page=0):
         if not store.game()['ended_at']:
@@ -808,15 +823,12 @@ def make_router(store, settings, bot_username, lock=None):
             elif key == 'reg:edit' and participant:
                 forms[user] = {'stage': 'wishes'}
                 await field(query.message, forms[user])
-            elif key == 'reg:join' and (participant or forms.get(user, {}).get('stage') == 'invite'):
-                if participant:
-                    forms[user] = {'stage': 'wishes'}
-                    await field(query.message, forms[user])
-                else:
-                    sent = await query.message.answer('Регистрируясь, ты обязуешься не выбывать из игры и подготовить подарок для своего получателя. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GIFT_BUDGET, reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
-                    forms[user] = {'stage': 'consent', 'message_id': sent.message_id}
+            elif key == 'reg:join' and participant is None:
+                forms[user] = {'stage': 'reg_token', 'round_id': store.game()['round_id']}
+                await query.message.answer('Введи токен регистрации, который выдал организатор.',
+                                           reply_markup=keyboard([[('↩️ В меню', 'menu')]]))
             else:
-                await query.message.answer('Возьми актуальную ссылку у организатора.')
+                await menu(query.message, user)
         elif key == 'reg:accept' and forms.get(user, {}).get('stage') == 'consent' and forms[user].get('message_id') == query.message.message_id:
             if store.game()['drawn_at'] is not None:
                 forms.pop(user, None)
@@ -852,6 +864,19 @@ def make_router(store, settings, bot_username, lock=None):
         user = message.from_user.id
         form = forms.get(user)
         if not form:
+            return
+        if form.get('stage') == 'reg_token':
+            game = store.game()
+            participant = store.participant(user)
+            if game['round_id'] != form['round_id'] or game['drawn_at'] is not None:
+                forms.pop(user, None)
+                await message.answer('Регистрация закрыта или игра изменилась. Открой /start.')
+            elif participant is not None:
+                await menu(message, user)
+            elif not hmac.compare_digest((message.text or '').strip().encode(), settings.invite_code.encode()):
+                await message.answer('Неверный токен. Попробуй ещё раз или попроси актуальный токен у организатора.')
+            else:
+                await registration_consent(message, user)
             return
         if form.get('stage') == 'complaint_lookup':
             if form['round_id'] != store.game()['round_id']:

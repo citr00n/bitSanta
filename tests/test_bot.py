@@ -70,12 +70,11 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send('/start')
         self.assertIn('bitSanta', self.session.sent[-1].text)
         await self.click('1:reg:join')
-        self.assertIn('ссылку', self.session.sent[-1].text)
+        self.assertIn('токен', self.session.sent[-1].text)
         await self.send('/start join_1_wrong')
         await self.click('1:reg:join')
-        self.assertIn('ссылку', self.session.sent[-1].text)
+        self.assertIn('токен', self.session.sent[-1].text)
         await self.send('/start join_1_abcdefghijklmnop')
-        await self.click('1:reg:join')
         self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
         await self.send('книга')
         self.assertEqual(self.store.count(), 0)
@@ -98,7 +97,6 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_late_profile_rejected(self):
         await self.send('/start join_1_abcdefghijklmnop')
-        await self.click('1:reg:join')
         await self.click('1:reg:accept')
         await self.send('книга')
         self.store.db.execute("UPDATE game SET drawn_at='2026-01-01'")
@@ -108,7 +106,6 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_skip_and_stale_buttons(self):
         await self.send('/start join_1_abcdefghijklmnop')
-        await self.click('1:reg:join')
         consent_id = len(self.session.sent)
         await self.click('1:reg:accept', message_id=consent_id + 100)
         await self.send('книга')
@@ -127,14 +124,12 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:rules')
         self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
         await self.send('/start join_1_abcdefghijklmnop')
-        await self.click('1:reg:join')
         self.assertIn('чрезвычайная ситуация', self.session.sent[-1].text)
         self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
         await self.click('1:menu')
         await self.send('книга')
         self.assertEqual(self.store.count(), 0)
         await self.send('/start join_1_abcdefghijklmnop')
-        await self.click('1:reg:join')
         await self.click('1:reg:accept')
         self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
         await self.send('  книга  ')
@@ -154,7 +149,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.store.db.commit()
         await self.send('/start join_1_abcdefghijklmnop')
         await self.click('2:reg:join')
-        self.assertIn('ссылку', self.session.sent[-1].text)
+        self.assertIn('токен', self.session.sent[-1].text)
         await self.click('1:reg:accept')
         self.assertIn('прошлой игре', self.session.sent[-1].text)
 
@@ -535,7 +530,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.game()['round_id'], 2)
         await self.send('/start join_1_abcdefghijklmnop', user_id=10)
         await self.click('2:reg:join', user_id=10)
-        self.assertIn('ссылку', self.session.sent[-1].text)
+        self.assertIn('токен', self.session.sent[-1].text)
         await self.send('/mod', user_id=9)
         self.assertIn('Тикетов нет', self.session.sent[-1].text)
 
@@ -640,7 +635,6 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_late_registration_callbacks_and_large_chat_id(self):
         await self.send('/start join_1_abcdefghijklmnop')
-        await self.click('1:reg:join')
         self.store.db.execute("UPDATE game SET drawn_at='2026-01-01'")
         self.store.db.commit()
         await self.click('1:reg:accept')
@@ -790,11 +784,63 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:admin:reset:confirm', user_id=1, message_id=confirm)
         self.assertIn('join_2_abcdefghijklmnop', self.session.sent[-1].text)
         await self.send('/start join_2_abcdefghijklmnop', user_id=10)
-        await self.click('2:reg:join', user_id=10)
         await self.click('2:reg:accept', user_id=10)
         await self.send('книга', user_id=10)
         await self.send('печенье', user_id=10)
         self.assertEqual(self.store.count(), 1)
+
+    async def test_token_entry_and_personalized_menu(self):
+        await self.send('/start')
+        buttons = [button.text for row in self.session.sent[-1].reply_markup.inline_keyboard for button in row]
+        self.assertIn('🎄 Участвовать', buttons)
+        self.assertNotIn('✏️ Изменить пожелания', buttons)
+        await self.click('1:reg:join')
+        await self.send('wrong-token')
+        self.assertIn('Неверный токен', self.session.sent[-1].text)
+        self.assertNotIn('wrong-token', self.session.sent[-1].text)
+        self.assertEqual(self.store.count(), 0)
+        await self.send(' abcdefghijklmnop ')
+        self.assertIn('чрезвычайная ситуация', self.session.sent[-1].text)
+        await self.click('1:reg:accept')
+        await self.send('книга')
+        await self.send('печенье')
+        await self.send('/start')
+        buttons = [button.text for row in self.session.sent[-1].reply_markup.inline_keyboard for button in row]
+        self.assertNotIn('🎄 Участвовать', buttons)
+        self.assertIn('✏️ Изменить пожелания', buttons)
+        await self.send('/start abcdefghijklmnop')
+        self.assertIn('bitSanta', self.session.sent[-1].text)
+        self.assertEqual(self.store.count(), 1)
+
+    async def test_token_start_cancel_and_late_entry(self):
+        await self.send('/start abcdefghijklmnop')
+        self.assertIn('чрезвычайная ситуация', self.session.sent[-1].text)
+        await self.click('1:menu')
+        await self.send('книга')
+        self.assertEqual(self.store.count(), 0)
+        await self.click('1:reg:join')
+        self.store.db.execute("UPDATE game SET drawn_at='2026-01-01'")
+        self.store.db.commit()
+        await self.send('abcdefghijklmnop')
+        self.assertIn('Регистрация закрыта', self.session.sent[-1].text)
+        self.assertEqual(self.store.count(), 0)
+        await self.send('/start abcdefghijklmnop')
+        self.assertIn('bitSanta', self.session.sent[-1].text)
+        self.assertEqual(self.store.count(), 0)
+
+    async def test_old_link_and_blocked_user_cannot_start_registration(self):
+        self.store.save_profile(10, 'alice', '', '')
+        self.store.db.execute("UPDATE participants SET blocked_at='2026-01-01' WHERE user_id=10")
+        self.store.db.execute('UPDATE game SET round_id=2')
+        self.store.db.commit()
+        await self.send('/start join_1_abcdefghijklmnop', user_id=11)
+        self.assertTrue(any(isinstance(m, SendMessage) and 'недействительны' in m.text for m in self.session.sent))
+        await self.send('/start abcdefghijklmnop')
+        buttons = [button.text for row in self.session.sent[-1].reply_markup.inline_keyboard for button in row]
+        self.assertNotIn('🎄 Участвовать', buttons)
+        self.assertNotIn('✏️ Изменить пожелания', buttons)
+        await self.click('2:reg:join')
+        self.assertIn('больше не участвуешь', self.session.sent[-1].text)
 
     async def test_group_updates_are_ignored(self):
         user = User(id=1, is_bot=False, first_name='A', username='alice')
