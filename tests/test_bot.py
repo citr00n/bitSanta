@@ -155,9 +155,11 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_draw_confirmation(self):
         await self.click('1:admin:draw', user_id=1)
-        self.assertIn('минимум 3', self.session.sent[-1].text)
-        for i in range(1, 4):
-            self.store.save_profile(i, f'user{i}', 'книга', 'печенье')
+        self.assertIn('минимум 2', self.session.sent[-1].text)
+        self.store.save_profile(1, 'user1', 'книга', 'печенье')
+        await self.click('1:admin:draw', user_id=1)
+        self.assertIn('минимум 2', self.session.sent[-1].text)
+        self.store.save_profile(2, 'user2', 'книга', 'печенье')
         await self.click('1:admin:draw', user_id=10)
         self.assertIsNone(self.store.game()['drawn_at'])
         await self.click('1:admin:draw', user_id=1)
@@ -166,7 +168,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.game()['drawn_at'])
         await self.click('1:admin:draw:confirm', user_id=1, message_id=confirmation)
         self.assertIsNotNone(self.store.game()['drawn_at'])
-        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 3)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 2)
         await self.click('1:admin:draw', user_id=1)
         self.assertIn('уже состоялась', self.session.sent[-1].text)
 
@@ -174,12 +176,11 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         now = datetime(2026, 12, 20, 15, tzinfo=timezone.utc)
         settings = SimpleNamespace(draw_at=now)
         lock = asyncio.Lock()
-        for i in range(1, 3):
-            self.store.save_profile(i, f'user{i}', f'wish{i}', '')
+        self.store.save_profile(1, 'user1', 'wish1', '')
         await process_cycle(self.store, settings, self.bot, lock, now - timedelta(seconds=1))
         await process_cycle(self.store, settings, self.bot, lock, now)
         self.assertIsNone(self.store.game()['drawn_at'])
-        self.store.save_profile(3, 'user3', 'wish3', '')
+        self.store.save_profile(2, 'user2', 'wish2', '')
         class FakeBot:
             def __init__(self):
                 self.sent = []
@@ -190,13 +191,13 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
                 self.sent.append((chat_id, text))
         bot = FakeBot()
         await process_cycle(self.store, settings, bot, lock, now)
-        self.assertEqual({item[0] for item in bot.sent}, {2, 3})
+        self.assertEqual({item[0] for item in bot.sent}, {2})
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 1)
         bot.fail = False
         await process_cycle(self.store, settings, bot, lock, now + timedelta(seconds=29))
-        self.assertEqual(len(bot.sent), 2)
+        self.assertEqual(len(bot.sent), 1)
         await process_cycle(self.store, settings, bot, lock, now + timedelta(seconds=30))
-        self.assertEqual({item[0] for item in bot.sent}, {1, 2, 3})
+        self.assertEqual({item[0] for item in bot.sent}, {1, 2})
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
 
     async def test_delivery_preserves_order_for_delayed_chat(self):

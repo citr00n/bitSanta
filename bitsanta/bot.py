@@ -717,8 +717,8 @@ def make_router(store, settings, bot_username, lock=None):
                 await query.message.answer('Игра завершена. Для новой игры сначала сбрось текущую.')
             elif game['drawn_at']:
                 await query.message.answer('Жеребьёвка уже состоялась')
-            elif store.count() < 3:
-                await query.message.answer('Для одного круга нужны минимум 3 участника')
+            elif store.count() < 2:
+                await query.message.answer('Для одного круга нужны минимум 2 участника')
             else:
                 sent = await query.message.answer('Запустить жеребьёвку?', reply_markup=keyboard([
                     [('🎲 Да, запустить', 'admin:draw:confirm')], [('↩️ В меню', 'menu')]]))
@@ -733,7 +733,7 @@ def make_router(store, settings, bot_username, lock=None):
                     await query.message.answer('Эта кнопка относится к прошлой игре. Открой /start.')
                     return
                 result = store.draw(datetime.now(timezone.utc))
-            await query.message.answer({'ok': 'Жеребьёвка проведена.', 'too_few': 'Для одного круга нужны минимум 3 участника',
+            await query.message.answer({'ok': 'Жеребьёвка проведена.', 'too_few': 'Для одного круга нужны минимум 2 участника',
                                         'drawn': 'Жеребьёвка уже состоялась',
                                         'ended': 'Игра завершена. Для новой игры сначала сбрось текущую.'}[result])
         elif key == 'recipient':

@@ -40,14 +40,14 @@ class StoreTests(unittest.TestCase):
 
     def test_draw_cycles_and_persistence(self):
         now = datetime(2026, 12, 20, tzinfo=timezone.utc)
-        for size in (3, 7):
+        for size in (2, 3, 7):
             with self.subTest(size=size), tempfile.TemporaryDirectory() as directory:
                 path = os.path.join(directory, 'game.sqlite3')
                 store = GameStore(path)
                 self.assertEqual(store.draw(now), 'too_few')
                 for user in range(1, size + 1):
                     self.assertTrue(store.save_profile(user, f'u{user}', '', ''))
-                    if user == 2:
+                    if user == 1:
                         self.assertEqual(store.draw(now), 'too_few')
                         self.assertIsNone(store.game()['drawn_at'])
                 self.assertEqual(store.draw(now), 'ok')

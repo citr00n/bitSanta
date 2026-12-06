@@ -99,7 +99,7 @@ class GameStore:
                 return 'drawn'
             ids = [row[0] for row in self.db.execute(
                 'SELECT user_id FROM participants WHERE blocked_at IS NULL')]
-            if len(ids) < 3:
+            if len(ids) < 2:
                 self.db.rollback()
                 return 'too_few'
             random.SystemRandom().shuffle(ids)
