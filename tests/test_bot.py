@@ -66,6 +66,98 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
 
+    async def test_admin_ticket_badge_counts_open_tickets(self):
+        def ticket_button(message):
+            return next((button for row in message.reply_markup.inline_keyboard for button in row
+                         if button.callback_data == '1:mod:list:o:0'), None)
+
+        await self.send('/menu', user_id=1)
+        self.assertEqual(ticket_button(self.session.sent[-1]).text, '🎫 Жалобы и тикеты (0)')
+        await self.send('/admin', user_id=1)
+        self.assertEqual(ticket_button(self.session.sent[-1]).text, '🎫 Жалобы и тикеты (0)')
+        for user in (10, 11):
+            await self.click('1:support:request', user_id=user)
+            await self.send('Вопрос', user_id=user)
+        ticket = self.store.db.execute('SELECT id FROM tickets ORDER BY id').fetchone()[0]
+        await self.send('/menu', user_id=1)
+        self.assertEqual(ticket_button(self.session.sent[-1]).text, '🎫 Жалобы и тикеты (2)')
+        await self.click(f'1:mod:close:{ticket}', user_id=1)
+        await self.send('/admin', user_id=1)
+        self.assertEqual(ticket_button(self.session.sent[-1]).text, '🎫 Жалобы и тикеты (1)')
+        await self.click(f'1:mod:open:{ticket}', user_id=1)
+        await self.send('/menu', user_id=1)
+        self.assertEqual(ticket_button(self.session.sent[-1]).text, '🎫 Жалобы и тикеты (2)')
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (9)')
+        self.store.db.commit()
+        await self.send('/menu', user_id=9)
+        self.assertEqual(ticket_button(self.session.sent[-1]).text, '🎫 Жалобы и тикеты')
+        await self.send('/menu', user_id=90)
+        self.assertIsNone(ticket_button(self.session.sent[-1]))
+        self.assertTrue(self.store.reset(1, None))
+        await self.send('/menu', user_id=1)
+        button = next(button for row in self.session.sent[-1].reply_markup.inline_keyboard for button in row
+                      if button.callback_data == '2:mod:list:o:0')
+        self.assertEqual(button.text, '🎫 Жалобы и тикеты (0)')
+
+    async def test_main_menu_shows_phase_count_and_only_own_recipient(self):
+        now = datetime.now(timezone.utc)
+        await self.send('/start', user_id=90)
+        text = self.session.sent[-1].text
+        self.assertIn('Фаза: Регистрация', text)
+        self.assertIn('Участников в игре: 0', text)
+        self.assertIn('Твой получатель: Не назначен', text)
+        buttons = [button.text for row in self.session.sent[-1].reply_markup.inline_keyboard for button in row]
+        self.assertNotIn('📊 Статистика', buttons)
+        for user in (1, 2, 3, 4):
+            self.store.save_profile(user, f'user{user}', '', '')
+        await self.send('/menu', user_id=1)
+        self.assertIn('Участников в игре: 4', self.session.sent[-1].text)
+        self.assertIn('Твой получатель: Не назначен', self.session.sent[-1].text)
+        self.store.db.execute('UPDATE game SET drawn_at=?', (now.isoformat(),))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                  [(1, 2), (2, 3), (3, 4), (4, 1)])
+        self.store.db.commit()
+        await self.send('/menu', user_id=1)
+        text = self.session.sent[-1].text
+        self.assertIn('Фаза: Обмен подарками', text)
+        self.assertIn('Твой получатель: @user2', text)
+        self.assertNotIn('@user3', text)
+        self.assertNotIn('@user4', text)
+        await self.send('/menu', user_id=90)
+        self.assertIn('Твой получатель: Не назначен', self.session.sent[-1].text)
+        self.assertNotIn('@user', self.session.sent[-1].text)
+        self.assertTrue(self.store.exclude(2, 'rules', 1, now))
+        await self.click('1:menu', user_id=1)
+        self.assertIn('Участников в игре: 3', self.session.sent[-1].text)
+        self.assertIn('Твой получатель: @user3', self.session.sent[-1].text)
+        await self.send('/menu', user_id=2)
+        self.assertIn('Твой получатель: Не назначен', self.session.sent[-1].text)
+        self.assertNotIn('@user', self.session.sent[-1].text)
+        self.assertTrue(self.store.finish(1, now))
+        await self.send('/menu', user_id=1)
+        self.assertIn('Фаза: Игра завершена', self.session.sent[-1].text)
+        self.assertIn('Твой получатель: @user3', self.session.sent[-1].text)
+        await self.send('/stats', user_id=90)
+        self.assertEqual(self.session.sent[-1].text, 'Участников в игре: 3')
+        self.assertTrue(self.store.reset(1, None))
+        await self.send('/menu', user_id=1)
+        self.assertIn('Фаза: Регистрация', self.session.sent[-1].text)
+        self.assertIn('Участников в игре: 0', self.session.sent[-1].text)
+        self.assertIn('Твой получатель: Не назначен', self.session.sent[-1].text)
+
+    async def test_main_menu_hides_blocked_recipient_after_confirmed_delivery(self):
+        now = datetime.now(timezone.utc)
+        for user in (1, 2, 3):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.store.db.execute('UPDATE game SET drawn_at=?', (now.isoformat(),))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id,received_at) VALUES (?,?,?)',
+                                  [(1, 2, now.isoformat()), (2, 3, None), (3, 1, None)])
+        self.store.db.commit()
+        self.assertTrue(self.store.exclude(2, 'rules', 1, now))
+        await self.send('/menu', user_id=1)
+        self.assertIn('Твой получатель: Подарок получен', self.session.sent[-1].text)
+        self.assertNotIn('@user2', self.session.sent[-1].text)
+
     async def test_registration(self):
         await self.send('/start')
         self.assertIn('bitSanta', self.session.sent[-1].text)

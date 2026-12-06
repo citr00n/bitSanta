@@ -212,6 +212,13 @@ def make_router(store, settings, bot_username, lock=None):
         return (user_id == settings.admin_id or
                 store.db.execute('SELECT 1 FROM moderators WHERE user_id=?', (user_id,)).fetchone() is not None)
 
+    def ticket_queue_button(user_id):
+        label = '🎫 Жалобы и тикеты'
+        if user_id == settings.admin_id:
+            count = store.db.execute('SELECT COUNT(*) FROM tickets WHERE closed_at IS NULL').fetchone()[0]
+            label += f' ({count})'
+        return label, 'mod:list:o:0'
+
     async def menu(message, user_id):
         forms.pop(user_id, None)
         participant = store.participant(user_id)
@@ -222,23 +229,36 @@ def make_router(store, settings, bot_username, lock=None):
         elif participant['blocked_at'] is None and game['drawn_at'] is None:
             rows.append([('✏️ Изменить пожелания', 'reg:edit')])
         rows.extend([[('📜 Правила', 'rules')],
-                     [('📊 Статистика', 'stats'), ('🆘 Поддержка', 'support')],
+                     [('🆘 Поддержка', 'support')],
                      [('💬 Сообщения модерации', 'tk:list:0')]])
-        if participant and participant['blocked_at'] is None and store.game()['drawn_at']:
+        recipient = 'Не назначен'
+        if participant and participant['blocked_at'] is None and game['drawn_at']:
+            assignment = store.db.execute('''SELECT p.username, p.blocked_at, a.received_at
+                FROM assignments a JOIN participants p ON p.user_id=a.recipient_id
+                WHERE a.santa_id=?''', (user_id,)).fetchone()
+            if assignment:
+                if assignment['blocked_at'] is None:
+                    recipient = '@' + assignment['username']
+                elif assignment['received_at']:
+                    recipient = 'Подарок получен'
             rows.insert(0, [('🎯 Мой получатель', 'recipient')])
             rows.insert(1, [('🎁 Статус моего подарка', 'incoming')])
-            if not store.game()['ended_at']:
+            if not game['ended_at']:
                 incoming = store.db.execute('SELECT id FROM assignments WHERE recipient_id=?', (user_id,)).fetchone()
                 if incoming and chat_target(store, incoming['id'], 'santa', user_id):
                     rows.insert(1, [('💬 Написать моему Санте', f"chat:santa:{incoming['id']:x}")])
         if is_staff(user_id):
-            rows.append([('🎫 Жалобы и тикеты', 'mod:list:o:0')])
+            rows.append([ticket_queue_button(user_id)])
         if user_id == settings.admin_id:
             rows.append([('⚙️ Администрирование', 'admin:menu')])
         draw_at = getattr(settings, 'draw_at', None)
         timing = f'\nЖеребьёвка: {draw_at.isoformat()}' if draw_at else ''
-        finished = '\nИгра завершена' if store.game()['ended_at'] else ''
-        await message.answer('🎄 bitSanta — Тайный Санта' + timing + finished, reply_markup=keyboard(rows))
+        phase = 'Игра завершена' if game['ended_at'] else 'Обмен подарками' if game['drawn_at'] else 'Регистрация'
+        text = (f'🎄 bitSanta — Тайный Санта\n\n'
+                f'📍 Фаза: {phase}\n'
+                f'👥 Участников в игре: {store.count()}\n'
+                f'🎯 Твой получатель: {recipient}{timing}')
+        await message.answer(text, reply_markup=keyboard(rows))
 
     async def field(message, form):
         label = 'Расскажи о своих пожеланиях.' if form['stage'] == 'wishes' else 'Что не стоит дарить? Например, сладости, печенье или любая еда.'
@@ -323,7 +343,7 @@ def make_router(store, settings, bot_username, lock=None):
                 [('🏁 Завершить игру / Итоги', 'admin:finish')],
                 [('🧹 Сбросить игру', 'admin:reset')]]
         rows.append([('👥 Модераторы', 'admin:mods:0')])
-        rows.append([('🎫 Жалобы и тикеты', 'mod:list:o:0')])
+        rows.append([ticket_queue_button(settings.admin_id)])
         rows.append([('🚫 Исключить участника', 'admin:ban')])
         await _answer(message, f'Участников: {store.count()}\nСтатус: {status}\nТокен регистрации: {settings.invite_code}\n{link}', reply_markup=keyboard(rows))
 
