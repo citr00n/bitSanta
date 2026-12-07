@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
@@ -12,6 +13,7 @@ from aiogram.methods import AnswerCallbackQuery, GetChat, SendMessage, SendPhoto
 from aiogram.types import Update, Message, Chat, User, CallbackQuery, Contact, MessageOriginHiddenUser, PhotoSize
 
 from bitsanta.bot import ANONYMITY_REMINDER, make_router, GIFT_BUDGET, process_cycle
+from bitsanta.__main__ import Settings
 from bitsanta.store import GameStore
 
 
@@ -76,6 +78,175 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         msg = Message(message_id=message_id or len(self.session.sent), date=datetime.now(timezone.utc), chat=Chat(id=user_id, type='private'), text='screen')
         query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
+
+    async def test_draw_reminders_start_three_hours_before_and_reach_late_registrants(self):
+        draw_at = datetime(2030, 5, 6, 18, tzinfo=timezone(timedelta(hours=3)))
+        settings = SimpleNamespace(draw_at=draw_at)
+        lock = asyncio.Lock()
+        for user in (1, 2, 3, 4):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.store.db.execute("UPDATE participants SET blocked_at='blocked' WHERE user_id=3")
+        self.store.db.execute("UPDATE participants SET withdrawn_at='withdrawn' WHERE user_id=4")
+        self.store.db.commit()
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, lock, draw_at - timedelta(hours=2))
+        await process_cycle(self.store, settings, self.bot, lock, draw_at - timedelta(hours=3, seconds=1))
+        self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+        await process_cycle(self.store, settings, self.bot, lock, draw_at - timedelta(hours=3))
+        sent = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertCountEqual([m.chat_id for m in sent], [1, 2])
+        self.assertTrue(all('⏰ Напоминание' in m.text and draw_at.isoformat() in m.text for m in sent))
+        self.assertTrue(all(any(b.callback_data == '1:menu' for row in m.reply_markup.inline_keyboard for b in row)
+                            for m in sent))
+        before = len(self.session.sent)
+        await process_cycle(self.store, settings, self.bot, lock, draw_at - timedelta(hours=2, minutes=59))
+        self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+        self.store.save_profile(5, 'lateuser', '', '')
+        await process_cycle(self.store, settings, self.bot, lock, draw_at - timedelta(hours=2))
+        sent = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertEqual([m.chat_id for m in sent], [5])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM draw_reminders WHERE delivered=1').fetchone()[0], 3)
+
+    async def test_draw_reminder_retries_across_restart_and_reset(self):
+        draw_at = datetime(2030, 5, 6, 15, tzinfo=timezone.utc)
+        now = draw_at - timedelta(hours=3)
+        settings = SimpleNamespace(draw_at=draw_at)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'reminders.sqlite3')
+            store = GameStore(path)
+            for user in (1, 2):
+                store.save_profile(user, f'user{user}', '', '')
+            try:
+                self.session.fail_target = 1
+                await process_cycle(store, settings, self.bot, asyncio.Lock(), now)
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='draw_reminder'").fetchone()[0], 1)
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM draw_reminders WHERE delivered=1').fetchone()[0], 1)
+            finally:
+                store.close()
+            store = GameStore(path)
+            try:
+                self.session.fail_target = None
+                before = len(self.session.sent)
+                await process_cycle(store, settings, self.bot, asyncio.Lock(), now + timedelta(seconds=29))
+                self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+                await process_cycle(store, settings, self.bot, asyncio.Lock(), now + timedelta(seconds=30))
+                sent = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+                self.assertEqual([m.chat_id for m in sent], [1])
+                await process_cycle(store, settings, self.bot, asyncio.Lock(), now + timedelta(minutes=1))
+                self.assertEqual(len([m for m in self.session.sent[before:] if isinstance(m, SendMessage)]), 1)
+                self.assertTrue(store.reset(1, draw_at))
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM draw_reminders').fetchone()[0], 0)
+                store.save_profile(1, 'user1', '', '')
+                before = len(self.session.sent)
+                await process_cycle(store, settings, self.bot, asyncio.Lock(), now + timedelta(minutes=2))
+                self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+            finally:
+                store.close()
+
+    async def test_draw_reminder_cancellation_and_changed_schedule(self):
+        now = datetime(2030, 5, 6, 12, tzinfo=timezone.utc)
+        old_draw = now + timedelta(hours=2)
+        new_draw = now + timedelta(hours=1)
+        for user in (1, 2):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.session.fail_target = 1
+        await process_cycle(self.store, SimpleNamespace(draw_at=old_draw), self.bot, asyncio.Lock(), now)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='draw_reminder'").fetchone()[0], 1)
+        self.session.fail_target = None
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=new_draw), self.bot, asyncio.Lock(), now + timedelta(seconds=1))
+        sent = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertCountEqual([m.chat_id for m in sent], [1, 2])
+        self.assertTrue(all(new_draw.isoformat() in m.text and old_draw.isoformat() not in m.text for m in sent))
+        self.store.save_profile(3, 'user3', '', '')
+        self.session.fail_target = 3
+        await process_cycle(self.store, SimpleNamespace(draw_at=new_draw), self.bot, asyncio.Lock(), now + timedelta(seconds=2))
+        self.assertTrue(self.store.withdraw(3, 1, now))
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='draw_reminder'").fetchone()[0], 0)
+        self.store.save_profile(3, 'user3', '', '')
+        self.session.fail_target = None
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=new_draw), self.bot, asyncio.Lock(), now + timedelta(seconds=3))
+        self.assertEqual([m.chat_id for m in self.session.sent[before:] if isinstance(m, SendMessage)], [3])
+        self.store.save_profile(4, 'user4', '', '')
+        self.session.fail_target = 4
+        await process_cycle(self.store, SimpleNamespace(draw_at=new_draw), self.bot, asyncio.Lock(), now + timedelta(seconds=4))
+        self.assertTrue(self.store.exclude(4, 'rules', 1, now))
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='draw_reminder'").fetchone()[0], 0)
+        self.store.save_profile(5, 'user5', '', '')
+        self.session.fail_target = 5
+        await process_cycle(self.store, SimpleNamespace(draw_at=new_draw), self.bot, asyncio.Lock(), now + timedelta(seconds=5))
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now + timedelta(seconds=5))
+        self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='draw_reminder'").fetchone()[0], 0)
+        await process_cycle(self.store, SimpleNamespace(draw_at=new_draw), self.bot, asyncio.Lock(),
+                            now + timedelta(seconds=5, milliseconds=100))
+        self.assertEqual(self.store.draw(now + timedelta(seconds=6)), 'ok')
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='draw_reminder'").fetchone()[0], 0)
+        self.session.fail_target = None
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=new_draw), self.bot, asyncio.Lock(), now + timedelta(seconds=6))
+        sent = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertFalse(any('⏰ Напоминание' in m.text for m in sent))
+
+    async def test_expired_reminder_is_discarded_when_draw_cannot_start(self):
+        draw_at = datetime(2030, 5, 6, 15, tzinfo=timezone.utc)
+        self.store.save_profile(1, 'user1', '', '')
+        self.session.fail_target = 1
+        await process_cycle(self.store, SimpleNamespace(draw_at=draw_at), self.bot,
+                            asyncio.Lock(), draw_at - timedelta(seconds=1))
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='draw_reminder'").fetchone()[0], 1)
+        self.session.fail_target = None
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=draw_at), self.bot, asyncio.Lock(), draw_at)
+        self.assertIsNone(self.store.game()['drawn_at'])
+        self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='draw_reminder'").fetchone()[0], 0)
+
+    async def test_configured_draw_date_and_refreshable_countdown(self):
+        variables = {'BOT_TOKEN': '123:fake', 'ADMIN_ID': '1', 'INVITE_CODE': 'abcdefghijklmnop',
+                     'DRAW_AT': '2026-12-13T23:30:00+03:00'}
+        with patch.dict(os.environ, variables, clear=True):
+            settings = Settings.from_env()
+        self.dp = Dispatcher()
+        self.dp.include_router(make_router(self.store, settings, 'test_bot'))
+        now = datetime(2026, 12, 10, 17, tzinfo=timezone.utc)
+        date_text = '2026-12-13T23:30:00+03:00'
+        with patch('bitsanta.bot.datetime', wraps=datetime) as clock:
+            clock.now.return_value = now
+            await self.send('/start', user_id=90)
+            self.assertIn(date_text, self.session.sent[-2].text)
+            menu = self.session.sent[-1]
+            self.assertIn(date_text, menu.text)
+            self.assertIn('⏳ До жеребьёвки: 3 д. 3 ч. 30 мин.', menu.text)
+            buttons = [(b.text, b.callback_data) for row in menu.reply_markup.inline_keyboard for b in row]
+            self.assertIn(('🔄 Обновить отсчёт', '1:menu'), buttons)
+            clock.now.return_value = now + timedelta(seconds=61)
+            await self.click('1:menu', user_id=90)
+            self.assertIn('⏳ До жеребьёвки: 3 д. 3 ч. 29 мин.', self.session.sent[-1].text)
+            await self.click('1:rules', user_id=90)
+            rules = self.session.sent[-1].text
+            self.assertIn(date_text, rules)
+            await self.send('/start join_1_abcdefghijklmnop', user_id=91)
+            self.assertTrue(self.session.sent[-1].text.endswith(rules))
+            clock.now.return_value = settings.draw_at.astimezone(timezone.utc) - timedelta(seconds=30)
+            await self.send('/menu', user_id=90)
+            self.assertIn('⏳ До жеребьёвки: 1 мин.', self.session.sent[-1].text)
+            clock.now.return_value = settings.draw_at.astimezone(timezone.utc)
+            await self.send('/menu', user_id=90)
+            self.assertIn('Время жеребьёвки наступило; ожидаем проведения.', self.session.sent[-1].text)
+            self.store.db.execute('UPDATE game SET drawn_at=?', (now.isoformat(),))
+            self.store.db.commit()
+            await self.send('/menu', user_id=90)
+            self.assertNotIn('⏳ До жеребьёвки', self.session.sent[-1].text)
+            self.assertNotIn(date_text, self.session.sent[-1].text)
+            self.assertTrue(self.store.reset(1, settings.draw_at))
+            await self.send('/start', user_id=90)
+            self.assertNotIn(date_text, self.session.sent[-2].text)
+            self.assertNotIn(date_text, self.session.sent[-1].text)
+            await self.click('2:rules', user_id=90)
+            self.assertNotIn(date_text, self.session.sent[-1].text)
 
     async def test_ban_choice_controls_unconfirmed_results(self):
         now = datetime.now(timezone.utc)
@@ -535,11 +706,12 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
                         '*4. Завершение*', '*5. Помощь и жалобы*', '*6. Исключение участника*'):
             self.assertIn(heading, guide.text)
         self.assertIn(GIFT_BUDGET, guide.text)
-        self.assertIn('13 декабря (воскресенье)', guide.text)
-        self.assertIn('13 декабря пройдёт жеребьёвка', guide.text)
+        self.assertNotIn('Регистрация продлится до', guide.text)
+        self.assertNotIn('13 декабря', guide.text)
         self.assertIn('После отметки можешь по желанию раскрыть свой ник', guide.text)
         self.assertIn('бот по возможности соединит его Санту с его получателем', guide.text)
         self.assertIn('bitSanta', menu.text)
+        self.assertNotIn('⏳ До жеребьёвки', menu.text)
         callbacks = [button.callback_data for row in menu.reply_markup.inline_keyboard for button in row]
         self.assertIn('1:guide', callbacks)
         await self.click('1:guide', user_id=90)
@@ -842,12 +1014,14 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:rules')
         self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
         self.assertEqual(self.session.sent[-1].parse_mode, 'Markdown')
-        for expected in ('13 декабря (воскресенье)', '13 декабря пройдёт жеребьёвка',
+        for expected in ('После жеребьёвки бот сообщит',
                          'можно отменить участие', 'Пиши получателю только через бота',
                          'После отметки можешь по желанию раскрыть свой ник', 'напиши в поддержку',
                          'бот по возможности соединит его Санту с его получателем',
                          'Правила могут дополняться'):
             self.assertIn(expected, self.session.sent[-1].text)
+        self.assertNotIn('Регистрация продлится до', self.session.sent[-1].text)
+        self.assertNotIn('13 декабря', self.session.sent[-1].text)
         rules = self.session.sent[-1].text
         await self.send('/start join_1_abcdefghijklmnop')
         self.assertIn('чрезвычайная ситуация', self.session.sent[-1].text)
@@ -1599,7 +1773,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send(' abcdefghijklmnop ')
         self.assertIn('чрезвычайная ситуация', self.session.sent[-1].text)
         self.assertIn('*📜 Правила игры*', self.session.sent[-1].text)
-        self.assertIn('13 декабря пройдёт жеребьёвка', self.session.sent[-1].text)
+        self.assertNotIn('13 декабря', self.session.sent[-1].text)
         self.assertEqual(self.session.sent[-1].parse_mode, 'Markdown')
         await self.click('1:reg:accept')
         await self.send('книга')

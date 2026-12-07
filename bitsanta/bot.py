@@ -3,6 +3,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 import hmac
+import math
 
 from aiogram import F, Router
 from aiogram.exceptions import (TelegramAPIError, TelegramNetworkError,
@@ -19,8 +20,8 @@ ANONYMITY_REMINDER = ('🔒 Чтобы не раскрыть личность, �
 GAME_RULES = (
     '*📜 Правила игры*\n\n'
     '*Регистрация и жеребьёвка*\n'
-    'Регистрация продлится до 13 декабря (воскресенье). До жеребьёвки можно отменить участие в меню бота. '
-    '13 декабря пройдёт жеребьёвка: бот сообщит, кому ты готовишь подарок.\n\n'
+    'До жеребьёвки можно отменить участие в меню бота. '
+    'После жеребьёвки бот сообщит, кому ты готовишь подарок.\n\n'
     '*Подарок*\n' + GIFT_BUDGET + '\n'
     'Учитывай пожелания и стоп-лист получателя.\n\n'
     '*Общение и передача*\n'
@@ -38,12 +39,12 @@ GAME_GUIDE = (
     '*🎄 Как играть в bitSanta*\n\n'
     '*1. Регистрация*\n'
     'Нажми «🎄 Участвовать», введи токен от организатора и заполни пожелания и стоп-лист. '
-    'Регистрация продлится до 13 декабря (воскресенье); до жеребьёвки можно выйти из игры через меню '
+    'До жеребьёвки можно выйти из игры через меню '
     'и при желании зарегистрироваться снова. После жеребьёвки ты обещаешь подготовить подарок; '
     'при чрезвычайной ситуации сразу сообщи организатору.\n\n'
     + GIFT_BUDGET + '\n\n'
     '*2. Жеребьёвка*\n'
-    '13 декабря пройдёт жеребьёвка. Бот покажет тебе одного получателя '
+    'После жеребьёвки бот покажет тебе одного получателя '
     'и его пожелания. Твой Санта останется неизвестен. Для теста достаточно двух участников, '
     'но тогда они смогут догадаться, кто кому дарит подарок.\n\n'
     '*3. Подготовка и передача подарка*\n'
@@ -213,11 +214,12 @@ async def process_cycle(store, settings, bot, lock, now):
         if (draw_at is not None and now >= draw_at.astimezone(timezone.utc)
                 and (retired is None or datetime.fromisoformat(retired) != draw_at)):
             store.draw(now)
+        store.schedule_draw_reminders(now, draw_at)
     while True:
         async with lock:
             row = store.db.execute('''SELECT o.* FROM outbox o
                 WHERE o.not_before <= ? AND o.kind IN ('draw','ready','unready','reveal',
-                    'player_blocked','recipient_left','santa_left','ticket_staff','ticket_staff_photo','ban_request')
+                    'player_blocked','recipient_left','santa_left','ticket_staff','ticket_staff_photo','ban_request','draw_reminder')
                 AND NOT EXISTS (SELECT 1 FROM outbox prev
                     WHERE prev.target_id=o.target_id AND prev.id<o.id)
                 ORDER BY o.id LIMIT 1''', (now.isoformat(),)).fetchone()
@@ -243,6 +245,17 @@ async def process_cycle(store, settings, bot, lock, now):
                         card = ('🎫 Сообщение от модерации\n\n' + msg['body'] + '\n\n' + ANONYMITY_REMINDER, buttons)
                 else:
                     card = None
+            elif row['kind'] == 'draw_reminder':
+                reminder = store.db.execute('''SELECT r.id FROM draw_reminders r
+                    JOIN participants p ON p.user_id=r.user_id
+                    WHERE r.id=? AND r.round_id=? AND r.user_id=?
+                        AND p.blocked_at IS NULL AND p.withdrawn_at IS NULL''',
+                    (row['draw_reminder_id'], store.game()['round_id'], row['target_id'])).fetchone()
+                if reminder is not None and draw_at is not None and store.game()['drawn_at'] is None:
+                    card = (f'⏰ Напоминание: жеребьёвка запланирована на {draw_at.isoformat()}. '
+                            'До неё можно отменить участие через главное меню.', None)
+                else:
+                    card = None
             elif row['kind'] == 'ban_request':
                 card = ban_request_card(store, row['ban_request_id'])
             else:
@@ -261,8 +274,15 @@ async def process_cycle(store, settings, bot, lock, now):
             except TelegramAPIError as exc:
                 logging.warning('Delivery failed: %s %s', row['kind'], type(exc).__name__)
                 store.db.execute('DELETE FROM outbox WHERE id=?', (row['id'],))
+                if row['kind'] == 'draw_reminder':
+                    store.db.execute('UPDATE draw_reminders SET delivered=1 WHERE id=?', (row['draw_reminder_id'],))
             else:
                 store.db.execute('DELETE FROM outbox WHERE id=?', (row['id'],))
+                if row['kind'] == 'draw_reminder':
+                    if card is None:
+                        store.db.execute('DELETE FROM draw_reminders WHERE id=? AND delivered=0', (row['draw_reminder_id'],))
+                    else:
+                        store.db.execute('UPDATE draw_reminders SET delivered=1 WHERE id=?', (row['draw_reminder_id'],))
             store.db.commit()
 
 
@@ -284,6 +304,22 @@ def make_router(store, settings, bot_username, lock=None):
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=text, callback_data=prefix + key) for text, key in row]
             for row in rows])
+
+    def scheduled_draw_at(game):
+        draw_at = getattr(settings, 'draw_at', None)
+        if draw_at is None or game['drawn_at'] is not None:
+            return None
+        retired = game['retired_draw_at']
+        if retired is not None and datetime.fromisoformat(retired) == draw_at:
+            return None
+        return draw_at
+
+    def draw_notice():
+        draw_at = scheduled_draw_at(store.game())
+        return f'\n\n🗓 Жеребьёвка: {draw_at.isoformat()}' if draw_at is not None else ''
+
+    def game_rules():
+        return GAME_RULES + draw_notice()
 
     async def _answer(message, text, **kwargs):
         markup = kwargs.pop('reply_markup', None)
@@ -340,8 +376,21 @@ def make_router(store, settings, bot_username, lock=None):
             rows.append([ticket_queue_button(user_id)])
         if user_id == settings.admin_id:
             rows.append([('⚙️ Администрирование', 'admin:menu')])
-        draw_at = getattr(settings, 'draw_at', None)
-        timing = f'\nЖеребьёвка: {draw_at.isoformat()}' if draw_at else ''
+        draw_at = scheduled_draw_at(game)
+        timing = ''
+        if draw_at is not None:
+            seconds = (draw_at.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+            if seconds <= 0:
+                countdown = 'Время жеребьёвки наступило; ожидаем проведения.'
+            else:
+                minutes = math.ceil(seconds / 60)
+                days, minutes = divmod(minutes, 24 * 60)
+                hours, minutes = divmod(minutes, 60)
+                parts = ([f'{days} д.'] if days else []) + ([f'{hours} ч.'] if hours or days else [])
+                parts.append(f'{minutes} мин.')
+                countdown = ' '.join(parts)
+            timing = f'\n🗓 Жеребьёвка: {draw_at.isoformat()}\n⏳ До жеребьёвки: {countdown}'
+            rows.append([('🔄 Обновить отсчёт', 'menu')])
         phase = 'Игра завершена' if game['ended_at'] else 'Обмен подарками' if game['drawn_at'] else 'Регистрация'
         text = (f'🎄 bitSanta — Тайный Санта\n\n'
                 f'📍 Фаза: {phase}\n'
@@ -350,7 +399,7 @@ def make_router(store, settings, bot_username, lock=None):
         await message.answer(text, reply_markup=keyboard(rows))
 
     async def game_guide(message):
-        await _answer(message, GAME_GUIDE, parse_mode='Markdown')
+        await _answer(message, GAME_GUIDE + draw_notice(), parse_mode='Markdown')
 
     async def field(message, form):
         label = ('Расскажи о своих пожеланиях (вишлист).' if form['stage'] == 'wishes'
@@ -360,7 +409,7 @@ def make_router(store, settings, bot_username, lock=None):
         form['message_id'] = sent.message_id
 
     async def registration_consent(message, user_id):
-        sent = await _answer(message, 'Регистрируясь, ты обязуешься не выбывать из игры после жеребьёвки и подготовить подарок для своего получателя. До жеребьёвки можно выйти через меню. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GAME_RULES, parse_mode='Markdown', reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
+        sent = await _answer(message, 'Регистрируясь, ты обязуешься не выбывать из игры после жеребьёвки и подготовить подарок для своего получателя. До жеребьёвки можно выйти через меню. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + game_rules(), parse_mode='Markdown', reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
         forms[user_id] = {'stage': 'consent', 'message_id': sent.message_id}
 
     @router.message(CommandStart())
@@ -1110,7 +1159,7 @@ def make_router(store, settings, bot_username, lock=None):
             await _answer(query.message, f'Участников в игре: {store.count()}')
         elif key == 'rules':
             forms.pop(user, None)
-            await _answer(query.message, GAME_RULES, parse_mode='Markdown')
+            await _answer(query.message, game_rules(), parse_mode='Markdown')
         elif key == 'reg:leave':
             forms.pop(user, None)
             participant = store.participant(user)

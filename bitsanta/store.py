@@ -1,5 +1,5 @@
 """SQLite-backed game state."""
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 import random
 import secrets
 import sqlite3
@@ -51,6 +51,12 @@ class GameStore:
             );
             CREATE UNIQUE INDEX IF NOT EXISTS ban_requests_pending_target
                 ON ban_requests(target_id) WHERE resolved_at IS NULL;
+            CREATE TABLE IF NOT EXISTS draw_reminders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                round_id INTEGER NOT NULL, user_id INTEGER NOT NULL REFERENCES participants(user_id),
+                draw_at TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(round_id, user_id, draw_at)
+            );
             CREATE TABLE IF NOT EXISTS outbox (
                 id INTEGER PRIMARY KEY,
                 target_id INTEGER NOT NULL,
@@ -58,6 +64,7 @@ class GameStore:
                 assignment_id INTEGER,
                 ticket_message_id INTEGER,
                 ban_request_id INTEGER,
+                draw_reminder_id INTEGER,
                 not_before TEXT NOT NULL
             );
         ''')
@@ -66,7 +73,8 @@ class GameStore:
                                            ('tickets', 'photo_file_id', 'TEXT'),
                                            ('tickets', 'reporter_username', 'TEXT'),
                                            ('ticket_messages', 'photo_file_id', 'TEXT'),
-                                           ('outbox', 'ban_request_id', 'INTEGER')):
+                                           ('outbox', 'ban_request_id', 'INTEGER'),
+                                           ('outbox', 'draw_reminder_id', 'INTEGER')):
             columns = {row['name'] for row in self.db.execute(f'PRAGMA table_info({table})')}
             if column not in columns:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {column_type}')
@@ -114,6 +122,9 @@ class GameStore:
             cursor = self.db.execute('''UPDATE participants SET withdrawn_at=?, wishes='', exclusions=''
                 WHERE user_id=? AND blocked_at IS NULL AND withdrawn_at IS NULL''',
                 (now.astimezone(timezone.utc).isoformat(), user_id))
+            if cursor.rowcount:
+                self.db.execute("DELETE FROM outbox WHERE target_id=? AND kind='draw_reminder'", (user_id,))
+                self.db.execute('DELETE FROM draw_reminders WHERE user_id=? AND delivered=0', (user_id,))
             self.db.commit()
             return cursor.rowcount == 1
         except BaseException:
@@ -137,6 +148,7 @@ class GameStore:
             if len(ids) < 2:
                 self.db.rollback()
                 return 'too_few'
+            self.db.execute("DELETE FROM outbox WHERE kind='draw_reminder'")
             random.SystemRandom().shuffle(ids)
             for index, santa in enumerate(ids):
                 recipient = ids[(index + 1) % len(ids)]
@@ -150,6 +162,37 @@ class GameStore:
         except BaseException:
             self.db.rollback()
             raise
+
+    def schedule_draw_reminders(self, now, draw_at):
+        now = now.astimezone(timezone.utc)
+        game = self.game()
+        retired = game['retired_draw_at']
+        active = (draw_at is not None and game['drawn_at'] is None
+                  and (retired is None or datetime.fromisoformat(retired) != draw_at)
+                  and now < draw_at.astimezone(timezone.utc))
+        with self.db:
+            if not active:
+                self.db.execute("DELETE FROM outbox WHERE kind='draw_reminder'")
+            else:
+                deadline = draw_at.astimezone(timezone.utc).isoformat()
+                self.db.execute('''DELETE FROM outbox WHERE kind='draw_reminder' AND draw_reminder_id IN
+                    (SELECT id FROM draw_reminders WHERE round_id<>? OR draw_at<>?)''',
+                    (game['round_id'], deadline))
+                if draw_at.astimezone(timezone.utc) - now <= timedelta(hours=3):
+                    self.db.execute('''INSERT OR IGNORE INTO draw_reminders(round_id,user_id,draw_at)
+                        SELECT ?, p.user_id, ? FROM participants p
+                        WHERE p.blocked_at IS NULL AND p.withdrawn_at IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM draw_reminders r
+                                WHERE r.round_id=? AND r.user_id=p.user_id AND r.draw_at=?)''',
+                        (game['round_id'], deadline, game['round_id'], deadline))
+                    self.db.execute('''INSERT INTO outbox(target_id,kind,draw_reminder_id,not_before)
+                        SELECT r.user_id, 'draw_reminder', r.id, ? FROM draw_reminders r
+                        JOIN participants p ON p.user_id=r.user_id
+                        WHERE r.round_id=? AND r.draw_at=? AND r.delivered=0
+                            AND p.blocked_at IS NULL AND p.withdrawn_at IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.kind='draw_reminder'
+                                            AND o.draw_reminder_id=r.id)''',
+                        (now.isoformat(), game['round_id'], deadline))
 
     def gift_action(self, action, edge_id, user_id, revision, now):
         """Apply one gift transition if its assignment and revision remain current."""
@@ -215,6 +258,8 @@ class GameStore:
             missing = int(bool(count_missing and outgoing and outgoing['received_at'] is None))
             self.db.execute('UPDATE participants SET blocked_at=?, block_reason=?, ban_missing=? WHERE user_id=?',
                             (timestamp, reason, missing, user_id))
+            self.db.execute("DELETE FROM outbox WHERE target_id=? AND kind='draw_reminder'", (user_id,))
+            self.db.execute('DELETE FROM draw_reminders WHERE user_id=? AND delivered=0', (user_id,))
             self.db.execute('''UPDATE ban_requests SET resolved_at=?, resolution='approved'
                 WHERE target_id=? AND resolved_at IS NULL''', (timestamp, user_id))
             edges = [row for row in (incoming, outgoing) if row is not None] if not game['ended_at'] else []
@@ -371,7 +416,7 @@ class GameStore:
             if self.game()['round_id'] != round_id:
                 self.db.rollback()
                 return False
-            for table in ('outbox', 'ban_requests', 'ticket_messages', 'tickets', 'assignments', 'participants'):
+            for table in ('outbox', 'draw_reminders', 'ban_requests', 'ticket_messages', 'tickets', 'assignments', 'participants'):
                 self.db.execute(f'DELETE FROM {table}')
             retired = draw_at.astimezone(timezone.utc).isoformat() if draw_at is not None else self.game()['retired_draw_at']
             self.db.execute('''UPDATE game SET round_id=round_id+1, drawn_at=NULL,
