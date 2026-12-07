@@ -77,6 +77,93 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
 
+    async def test_ban_choice_controls_unconfirmed_results(self):
+        now = datetime.now(timezone.utc)
+        for phase in ('exchange', 'ended'):
+            for include in (False, True):
+                for confirmed in (False, True):
+                    with self.subTest(phase=phase, include=include, confirmed=confirmed):
+                        round_id = self.store.game()['round_id']
+                        prefix = f'{round_id:x}:'
+                        for user in (1, 2, 3, 4):
+                            self.store.save_profile(user, f'user{user}', '', '')
+                        self.store.db.execute('UPDATE game SET drawn_at=?', (now.isoformat(),))
+                        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                                  [(1, 2), (2, 3), (3, 4), (4, 1)])
+                        if confirmed:
+                            self.store.db.execute('UPDATE assignments SET received_at=? WHERE santa_id=2',
+                                                  (now.isoformat(),))
+                        self.store.db.commit()
+                        if phase == 'ended':
+                            self.assertTrue(self.store.finish(round_id, now))
+                        await self.click(prefix + 'admin:ban', user_id=1)
+                        await self.send('user2', user_id=1)
+                        await self.click(prefix + 'admin:ban:reason:rules', user_id=1)
+                        buttons = [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+                        self.assertIn(prefix + 'admin:ban:confirm:yes', buttons)
+                        self.assertIn(prefix + 'admin:ban:confirm:no', buttons)
+                        confirmation = len(self.session.sent)
+                        choice = prefix + 'admin:ban:confirm:' + ('yes' if include else 'no')
+                        await self.click(choice, user_id=2, message_id=confirmation)
+                        await self.click(choice, user_id=1, message_id=confirmation + 1)
+                        self.assertIsNone(self.store.participant(2)['blocked_at'])
+                        await self.click(choice, user_id=1, message_id=confirmation)
+                        await self.click(choice, user_id=1, message_id=confirmation)
+                        self.assertIsNotNone(self.store.participant(2)['blocked_at'])
+                        if phase == 'exchange':
+                            self.assertTrue(self.store.finish(round_id, now))
+                        await self.click(prefix + 'admin:results:0', user_id=1)
+                        text = self.session.sent[-1].text
+                        expected_total = (3 if phase == 'exchange' and confirmed else 4 if confirmed else
+                                          3 + int(include))
+                        self.assertIn(f'Получение подтверждено: {int(confirmed)} из {expected_total}', text)
+                        if include and not confirmed:
+                            self.assertIn('@user2', text)
+                        else:
+                            self.assertNotIn('@user2', text)
+                        self.assertTrue(self.store.reset(round_id, None))
+
+    async def test_ban_before_draw_does_not_create_missing_gift(self):
+        now = datetime.now(timezone.utc)
+        for user in (1, 2, 3, 4):
+            self.store.save_profile(user, f'user{user}', '', '')
+        await self.click('1:admin:ban', user_id=1)
+        await self.send('user2', user_id=1)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        await self.click('1:admin:ban:confirm:yes', user_id=1)
+        self.assertEqual(self.store.draw(now), 'ok')
+        self.assertTrue(self.store.finish(1, now))
+        await self.click('1:admin:results:0', user_id=1)
+        self.assertIn('Получение подтверждено: 0 из 3', self.session.sent[-1].text)
+        self.assertNotIn('@user2', self.session.sent[-1].text)
+
+    async def test_counted_banned_gift_paginates_with_other_results(self):
+        now = datetime.now(timezone.utc)
+        for user in range(1, 32):
+            self.store.save_profile(user, f'user{user:02}', '', '')
+        self.assertEqual(self.store.draw(now), 'ok')
+        self.assertTrue(self.store.exclude(1, 'rules', 1, now, count_missing=True))
+        self.assertTrue(self.store.finish(1, now))
+        await self.click('1:admin:results:0', user_id=1)
+        self.assertIn('Получение подтверждено: 0 из 31', self.session.sent[-1].text)
+        self.assertIn('@user01', self.session.sent[-1].text)
+        self.assertNotIn('@user31', self.session.sent[-1].text)
+        await self.click('1:admin:results:1', user_id=1)
+        self.assertIn('@user31', self.session.sent[-1].text)
+        self.assertNotIn('@user01', self.session.sent[-1].text)
+
+    async def test_legacy_post_finish_ban_keeps_unconfirmed_gift_in_results(self):
+        now = datetime.now(timezone.utc)
+        for user in (1, 2):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.assertEqual(self.store.draw(now), 'ok')
+        self.assertTrue(self.store.finish(1, now))
+        self.store.db.execute('UPDATE participants SET blocked_at=? WHERE user_id=2', (now.isoformat(),))
+        self.store.db.commit()
+        await self.click('1:admin:results:0', user_id=1)
+        self.assertIn('Получение подтверждено: 0 из 2', self.session.sent[-1].text)
+        self.assertIn('@user2', self.session.sent[-1].text)
+
     async def test_admin_sees_ticket_usernames_but_moderator_does_not(self):
         self.store.save_profile(11, 'target11', '', '')
         self.store.db.execute('INSERT INTO moderators(user_id) VALUES (2)')
@@ -150,7 +237,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         pending = self.store.db.execute('SELECT * FROM ban_requests WHERE resolved_at IS NULL').fetchone()
         await self.click(f"1:admin:ban:req:{pending['id']}", user_id=1)
         await self.click('1:admin:ban:reason:rules', user_id=1)
-        await self.click('1:admin:ban:confirm', user_id=1)
+        await self.click('1:admin:ban:confirm:no', user_id=1)
         self.assertIsNotNone(self.store.participant(92)['blocked_at'])
         self.assertEqual(self.store.db.execute('SELECT resolution FROM ban_requests WHERE id=?', (pending['id'],)).fetchone()[0], 'approved')
         self.assertEqual(self.store.count(), 1)
@@ -161,7 +248,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
         await self.click(f"1:admin:ban:t:{ticket['id']}", user_id=1)
         await self.click('1:admin:ban:reason:rules', user_id=1)
-        await self.click('1:admin:ban:confirm', user_id=1)
+        await self.click('1:admin:ban:confirm:no', user_id=1)
         self.assertIsNotNone(self.store.participant(91)['blocked_at'])
         self.assertEqual(self.store.count(), 0)
         await self.send('/start join_1_abcdefghijklmnop', user_id=91, username='guest91')
@@ -334,7 +421,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.participant(10)['blocked_at'])
         await self.click(f"1:admin:ban:req:{request['id']}", user_id=1)
         await self.click('1:admin:ban:reason:rules', user_id=1)
-        await self.click('1:admin:ban:confirm', user_id=1)
+        await self.click('1:admin:ban:confirm:no', user_id=1)
         self.assertIsNotNone(self.store.participant(10)['blocked_at'])
         self.assertEqual(self.store.db.execute('SELECT resolution FROM ban_requests').fetchone()[0], 'approved')
         await self.click(f"1:admin:ban:reject:{request['id']}", user_id=1)
@@ -386,7 +473,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click(f"1:admin:ban:req:{second['id']}", user_id=1)
         self.assertNotIn('@user11', self.session.sent[-1].text)
         await self.click('1:admin:ban:reason:rules', user_id=1)
-        await self.click('1:admin:ban:confirm', user_id=1)
+        await self.click('1:admin:ban:confirm:no', user_id=1)
         self.assertIsNotNone(self.store.participant(11)['blocked_at'])
         self.assertEqual(self.store.db.execute('SELECT resolution FROM ban_requests WHERE id=?', (second['id'],)).fetchone()[0],
                          'approved')
@@ -966,8 +1053,8 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send('@USER2', user_id=1)
         await self.click('1:admin:ban:reason:rules', user_id=1)
         confirmation = len(self.session.sent)
-        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirmation)
-        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirmation)
+        await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirmation)
+        await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirmation)
         edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
         self.assertEqual(edge['recipient_id'], 3)
         self.assertNotEqual(edge['id'], old)
@@ -1007,7 +1094,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('@user2', self.session.sent[-1].text)
                 await self.click(prefix + 'admin:ban:reason:rules', user_id=1)
                 confirmation = len(self.session.sent)
-                await self.click(prefix + 'admin:ban:confirm', user_id=1, message_id=confirmation)
+                await self.click(prefix + 'admin:ban:confirm:no', user_id=1, message_id=confirmation)
                 self.assertIsNotNone(self.store.participant(2)['blocked_at'])
                 self.assertEqual(self.store.count(), 2)
                 after = [tuple(row) for row in self.store.db.execute('SELECT * FROM assignments ORDER BY id')]
@@ -1016,7 +1103,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertTrue(all(2 not in (row[1], row[2]) for row in after))
                 if phase != 'ended':
-                    await self.click(prefix + 'admin:ban:confirm', user_id=1, message_id=confirmation)
+                    await self.click(prefix + 'admin:ban:confirm:no', user_id=1, message_id=confirmation)
                     self.assertEqual(self.store.count(), 2)
                 self.assertTrue(self.store.reset(round_id, None))
 
@@ -1047,7 +1134,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:admin:ban:reason:rules', user_id=1)
         confirmation = len(self.session.sent)
         self.assertEqual(self.store.draw(now), 'ok')
-        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirmation)
+        await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirmation)
         self.assertIsNotNone(self.store.participant(2)['blocked_at'])
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM assignments').fetchone()[0], 3)
 
@@ -1266,7 +1353,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send('11', user_id=1)
         await self.click('1:admin:ban:reason:unavailable', user_id=1)
         confirm = len(self.session.sent)
-        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirm)
+        await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirm)
         await self.send('только старому адресату', user_id=10)
         self.assertFalse(any(isinstance(m, SendMessage) and 'только старому адресату' in m.text for m in self.session.sent))
         await self.click(f'1:gift:ready:{old:x}:0', user_id=10)
@@ -1283,14 +1370,14 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('@user12', self.session.sent[-1].text)
         await self.click('1:admin:ban:reason:rules', user_id=1)
         confirm = len(self.session.sent)
-        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirm)
+        await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirm)
         edges = {(r['santa_id'], r['recipient_id']) for r in self.store.db.execute('SELECT * FROM assignments')}
         self.assertEqual(edges, {(10, 13), (13, 10)})
         await self.click('1:admin:ban', user_id=1)
         await self.send('13', user_id=1)
         await self.click('1:admin:ban:reason:rules', user_id=1)
         confirm = len(self.session.sent)
-        await self.click('1:admin:ban:confirm', user_id=1, message_id=confirm)
+        await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirm)
         self.assertEqual(self.store.count(), 1)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM assignments').fetchone()[0], 0)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 1)

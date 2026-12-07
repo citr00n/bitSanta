@@ -19,7 +19,7 @@ class GameStore:
             INSERT OR IGNORE INTO game(id) VALUES (1);
             CREATE TABLE IF NOT EXISTS participants (
                 user_id INTEGER PRIMARY KEY, username TEXT NOT NULL, wishes TEXT NOT NULL,
-                exclusions TEXT NOT NULL, blocked_at TEXT, block_reason TEXT, withdrawn_at TEXT
+                exclusions TEXT NOT NULL, blocked_at TEXT, block_reason TEXT, withdrawn_at TEXT, ban_missing INTEGER
             );
             CREATE TABLE IF NOT EXISTS moderators (
                 user_id INTEGER PRIMARY KEY
@@ -62,6 +62,7 @@ class GameStore:
             );
         ''')
         for table, column, column_type in (('participants', 'withdrawn_at', 'TEXT'),
+                                           ('participants', 'ban_missing', 'INTEGER'),
                                            ('tickets', 'photo_file_id', 'TEXT'),
                                            ('tickets', 'reporter_username', 'TEXT'),
                                            ('ticket_messages', 'photo_file_id', 'TEXT'),
@@ -188,7 +189,7 @@ class GameStore:
             self.db.rollback()
             raise
 
-    def exclude(self, user_id, reason, round_id, now, ticket_id=None):
+    def exclude(self, user_id, reason, round_id, now, ticket_id=None, count_missing=False):
         """Exclude a participant, reconnecting affected edges only during exchange."""
         self.db.execute('BEGIN IMMEDIATE')
         try:
@@ -205,16 +206,18 @@ class GameStore:
             if person is None:
                 self.db.execute('''INSERT INTO participants(user_id,username,wishes,exclusions,withdrawn_at)
                                 VALUES (?, '', '', '', ?)''', (user_id, timestamp))
+            outgoing = (self.db.execute('SELECT * FROM assignments WHERE santa_id=?', (user_id,)).fetchone()
+                        if game['drawn_at'] else None)
             if game['drawn_at'] and not game['ended_at']:
                 incoming = self.db.execute('SELECT * FROM assignments WHERE recipient_id=?', (user_id,)).fetchone()
-                outgoing = self.db.execute('SELECT * FROM assignments WHERE santa_id=?', (user_id,)).fetchone()
             else:
-                incoming = outgoing = None
-            self.db.execute('UPDATE participants SET blocked_at=?, block_reason=? WHERE user_id=?',
-                            (timestamp, reason, user_id))
+                incoming = None
+            missing = int(bool(count_missing and outgoing and outgoing['received_at'] is None))
+            self.db.execute('UPDATE participants SET blocked_at=?, block_reason=?, ban_missing=? WHERE user_id=?',
+                            (timestamp, reason, missing, user_id))
             self.db.execute('''UPDATE ban_requests SET resolved_at=?, resolution='approved'
                 WHERE target_id=? AND resolved_at IS NULL''', (timestamp, user_id))
-            edges = [row for row in (incoming, outgoing) if row is not None]
+            edges = [row for row in (incoming, outgoing) if row is not None] if not game['ended_at'] else []
             for edge in edges:
                 self.db.execute("""DELETE FROM outbox WHERE kind IN ('draw','ready','unready','reveal')
                                    AND assignment_id=?""", (edge['id'],))
@@ -223,7 +226,7 @@ class GameStore:
             self.db.execute("""DELETE FROM outbox WHERE target_id=?
                 AND kind IN ('draw','ready','unready','reveal')""", (user_id,))
             santa = incoming['santa_id'] if incoming else None
-            recipient = outgoing['recipient_id'] if outgoing else None
+            recipient = outgoing['recipient_id'] if outgoing and not game['ended_at'] else None
             santa_active = santa is not None and self.participant(santa)['blocked_at'] is None
             recipient_active = recipient is not None and self.participant(recipient)['blocked_at'] is None
             new_edge = None

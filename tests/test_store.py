@@ -53,6 +53,7 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual(message['body'], 'Старый ответ')
                 self.assertIn('ban_request_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
                 self.assertIsNone(store.participant(9)['withdrawn_at'])
+                self.assertIsNone(store.participant(9)['ban_missing'])
                 self.assertEqual(store.participant(9)['wishes'], 'Пожелание')
                 self.assertIsNone(ticket['reporter_username'])
                 self.assertIsNone(message['photo_file_id'])

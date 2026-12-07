@@ -448,7 +448,16 @@ def make_router(store, settings, bot_username, lock=None):
         if not store.game()['ended_at']:
             await _answer(message, 'Игра ещё не завершена.')
             return
-        total, received = store.db.execute('SELECT COUNT(*), COUNT(received_at) FROM assignments').fetchone()
+        result_rows = '''WITH result_rows AS (
+            SELECT p.user_id, p.username, a.received_at FROM assignments a
+                JOIN participants p ON p.user_id=a.santa_id
+                WHERE a.received_at IS NOT NULL OR p.blocked_at IS NULL OR p.ban_missing IS NOT 0
+            UNION ALL
+            SELECT p.user_id, p.username, NULL AS received_at FROM participants p
+                WHERE p.ban_missing=1 AND NOT EXISTS
+                    (SELECT 1 FROM assignments a WHERE a.santa_id=p.user_id)
+        )'''
+        total, received = store.db.execute(result_rows + ' SELECT COUNT(*), COUNT(received_at) FROM result_rows').fetchone()
         missing = total - received
         if page < 0 or (page and page * 30 >= missing):
             return
@@ -458,9 +467,9 @@ def make_router(store, settings, bot_username, lock=None):
         elif not missing:
             text += 'Получение всех подарков подтверждено.'
         else:
-            players = store.db.execute('''SELECT p.username FROM assignments a
-                JOIN participants p ON p.user_id=a.santa_id WHERE a.received_at IS NULL
-                ORDER BY lower(p.username), p.user_id LIMIT 30 OFFSET ?''', (page * 30,)).fetchall()
+            players = store.db.execute(result_rows + ''' SELECT username FROM result_rows
+                WHERE received_at IS NULL ORDER BY lower(username), user_id LIMIT 30 OFFSET ?''',
+                (page * 30,)).fetchall()
             text += 'Санты, чьи подарки не подтверждены получателями:\n' + '\n'.join('@' + p['username'] for p in players)
         nav = []
         if page:
@@ -974,17 +983,19 @@ def make_router(store, settings, bot_username, lock=None):
             if form.get('stage') != 'ban_reason' or reason not in ('unavailable', 'rules'):
                 return
             label = form['label']
-            sent = await _answer(query.message, f'Исключить {label}? Отменить нельзя.', reply_markup=keyboard([
-                [('🚫 Да, исключить', 'admin:ban:confirm')], [('↩️ В меню', 'menu')]]))
+            sent = await _answer(query.message, f'Исключить {label}? Отменить нельзя. Учитывать его неподтверждённый подарок в итогах, если он есть?', reply_markup=keyboard([
+                [('🚫 Исключить и учитывать', 'admin:ban:confirm:yes')],
+                [('🚫 Исключить и не учитывать', 'admin:ban:confirm:no')], [('↩️ В меню', 'menu')]]))
             form.update(stage='ban_confirm', reason=reason, message_id=sent.message_id)
-        elif key == 'admin:ban:confirm' and user == settings.admin_id:
+        elif key in ('admin:ban:confirm:yes', 'admin:ban:confirm:no') and user == settings.admin_id:
             form = forms.get(user, {})
             if form.get('stage') != 'ban_confirm' or form.get('message_id') != query.message.message_id:
                 return
             forms.pop(user, None)
             async with lock:
                 changed = store.exclude(form['target_id'], form['reason'], form['round_id'],
-                                        datetime.now(timezone.utc), form.get('ticket_id'))
+                                        datetime.now(timezone.utc), form.get('ticket_id'),
+                                        count_missing=key.endswith(':yes'))
             await _answer(query.message, 'Участник исключён.' if changed else 'Исключение недоступно или участник не найден.')
         elif key == 'admin:draw' and user == settings.admin_id:
             forms.pop(user, None)
