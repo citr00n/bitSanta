@@ -448,6 +448,10 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
                         '*4. Завершение*', '*5. Помощь и жалобы*', '*6. Исключение участника*'):
             self.assertIn(heading, guide.text)
         self.assertIn(GIFT_BUDGET, guide.text)
+        self.assertIn('13 декабря (воскресенье)', guide.text)
+        self.assertIn('13 декабря пройдёт жеребьёвка', guide.text)
+        self.assertIn('После отметки можешь по желанию раскрыть свой ник', guide.text)
+        self.assertIn('бот по возможности соединит его Санту с его получателем', guide.text)
         self.assertIn('bitSanta', menu.text)
         callbacks = [button.callback_data for row in menu.reply_markup.inline_keyboard for button in row]
         self.assertIn('1:guide', callbacks)
@@ -750,6 +754,13 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
     async def test_budget_and_cancel_across_profile_screens(self):
         await self.click('1:rules')
         self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
+        self.assertEqual(self.session.sent[-1].parse_mode, 'Markdown')
+        for expected in ('13 декабря (воскресенье)', '13 декабря пройдёт жеребьёвка',
+                         'можно отменить участие', 'Пиши получателю только через бота',
+                         'После отметки можешь по желанию раскрыть свой ник', 'напиши в поддержку',
+                         'бот по возможности соединит его Санту с его получателем',
+                         'Правила могут дополняться'):
+            self.assertIn(expected, self.session.sent[-1].text)
         await self.send('/start join_1_abcdefghijklmnop')
         self.assertIn('чрезвычайная ситуация', self.session.sent[-1].text)
         self.assertIn(GIFT_BUDGET, self.session.sent[-1].text)
