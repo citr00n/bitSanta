@@ -353,13 +353,14 @@ def make_router(store, settings, bot_username, lock=None):
         await _answer(message, GAME_GUIDE, parse_mode='Markdown')
 
     async def field(message, form):
-        label = 'Расскажи о своих пожеланиях.' if form['stage'] == 'wishes' else 'Что не стоит дарить? Например, сладости, печенье или любая еда.'
+        label = ('Расскажи о своих пожеланиях (вишлист).' if form['stage'] == 'wishes'
+                 else 'Что не стоит дарить (банлист)? Например, сладости, печенье или любая еда.')
         sent = await _answer(message, label, reply_markup=keyboard([
             [('➖ Ничего не указывать', 'reg:skip:' + form['stage'])], [('↩️ В меню', 'menu')]]))
         form['message_id'] = sent.message_id
 
     async def registration_consent(message, user_id):
-        sent = await _answer(message, 'Регистрируясь, ты обязуешься не выбывать из игры после жеребьёвки и подготовить подарок для своего получателя. До жеребьёвки можно выйти через меню. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GIFT_BUDGET, reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
+        sent = await _answer(message, 'Регистрируясь, ты обязуешься не выбывать из игры после жеребьёвки и подготовить подарок для своего получателя. До жеребьёвки можно выйти через меню. Исключение — чрезвычайная ситуация. Если она возникнет, сообщи организатору как можно скорее.\n\n' + GAME_RULES, parse_mode='Markdown', reply_markup=keyboard([[('✅ Принимаю и участвую', 'reg:accept')], [('↩️ В меню', 'menu')]]))
         forms[user_id] = {'stage': 'consent', 'message_id': sent.message_id}
 
     @router.message(CommandStart())
