@@ -112,6 +112,21 @@ class GameStore:
             self.db.rollback()
             raise
 
+    def update_player(self, user_id, field, value, round_id):
+        if field not in ('username', 'wishes', 'exclusions'):
+            return False
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            if self.game()['round_id'] != round_id:
+                self.db.rollback()
+                return False
+            cursor = self.db.execute(f'UPDATE participants SET {field}=? WHERE user_id=?', (value, user_id))
+            self.db.commit()
+            return cursor.rowcount == 1
+        except BaseException:
+            self.db.rollback()
+            raise
+
     def withdraw(self, user_id, round_id, now):
         self.db.execute('BEGIN IMMEDIATE')
         try:

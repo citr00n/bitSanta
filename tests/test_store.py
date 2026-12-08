@@ -111,6 +111,20 @@ class StoreTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_admin_player_updates_only_profile_fields_in_current_round(self):
+        store = GameStore(':memory:')
+        try:
+            store.save_profile(10, 'user10', 'old', 'food')
+            self.assertFalse(store.update_player(10, 'blocked_at', 'anything', 1))
+            self.assertFalse(store.update_player(10, 'wishes', 'wrong round', 2))
+            self.assertFalse(store.update_player(99, 'wishes', 'missing', 1))
+            self.assertTrue(store.update_player(10, 'wishes', 'new', 1))
+            self.assertEqual(store.participant(10)['wishes'], 'new')
+            self.assertIsNone(store.participant(10)['blocked_at'])
+            self.assertEqual(store.participant(10)['exclusions'], 'food')
+        finally:
+            store.close()
+
     def test_profiles_and_phase(self):
         store = GameStore(':memory:')
         try:

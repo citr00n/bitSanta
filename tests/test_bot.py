@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
-from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
-from aiogram.methods import AnswerCallbackQuery, GetChat, SendMessage, SendPhoto
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetChat, SendMessage, SendPhoto
 from aiogram.types import Update, Message, Chat, User, CallbackQuery, Contact, MessageOriginHiddenUser, PhotoSize
 
 from bitsanta.bot import ANONYMITY_REMINDER, make_router, GIFT_BUDGET, process_cycle
@@ -24,6 +24,11 @@ class Session(BaseSession):
         self.fail_target = None
         self.usernames = {}
         self.fail_get_chat = False
+        self.messages = {}
+        self.latest = {}
+        self.last_message_id = None
+        self.missing_edits = set()
+        self.unchanged_edits = set()
 
     async def close(self):
         pass
@@ -36,15 +41,37 @@ class Session(BaseSession):
             if self.fail_get_chat:
                 raise TelegramNetworkError(method=method, message='offline')
             return Chat(id=method.chat_id, type='private', username=self.usernames.get(method.chat_id))
+        if isinstance(method, EditMessageText):
+            key = (method.chat_id, method.message_id)
+            if key in self.missing_edits or key not in self.messages:
+                raise TelegramBadRequest(method=method, message='message to edit not found')
+            if key in self.unchanged_edits:
+                raise TelegramBadRequest(method=method, message='message is not modified')
+            msg = Message(message_id=method.message_id, date=datetime.now(timezone.utc),
+                          chat=Chat(id=method.chat_id, type='private'), text=method.text,
+                          reply_markup=method.reply_markup)
+            self.messages[key] = msg
+            self.latest[method.chat_id] = method.message_id
+            self.last_message_id = method.message_id
+            return msg
         if isinstance(method, (SendMessage, SendPhoto)) and method.chat_id == self.fail_target:
             raise TelegramNetworkError(method=method, message='offline')
         if isinstance(method, SendMessage):
-            return Message(message_id=len(self.sent), date=datetime.now(timezone.utc),
-                           chat=Chat(id=method.chat_id, type='private'), text=method.text)
+            msg = Message(message_id=len(self.sent), date=datetime.now(timezone.utc),
+                          chat=Chat(id=method.chat_id, type='private'), text=method.text,
+                          reply_markup=method.reply_markup)
+            self.messages[(method.chat_id, msg.message_id)] = msg
+            self.latest[method.chat_id] = msg.message_id
+            self.last_message_id = msg.message_id
+            return msg
         if isinstance(method, SendPhoto):
             photo = PhotoSize(file_id=str(method.photo), file_unique_id='test', width=1, height=1)
-            return Message(message_id=len(self.sent), date=datetime.now(timezone.utc),
-                           chat=Chat(id=method.chat_id, type='private'), photo=[photo])
+            msg = Message(message_id=len(self.sent), date=datetime.now(timezone.utc),
+                          chat=Chat(id=method.chat_id, type='private'), photo=[photo],
+                          reply_markup=method.reply_markup)
+            self.messages[(method.chat_id, msg.message_id)] = msg
+            self.last_message_id = msg.message_id
+            return msg
         raise AssertionError(type(method))
 
     async def stream_content(self, *args, **kwargs):
@@ -75,9 +102,215 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
     async def click(self, data, username='alice', message_id=None, user_id=10):
         self.n += 1
         user = User(id=user_id, is_bot=False, first_name='A', username=username)
-        msg = Message(message_id=message_id or len(self.session.sent), date=datetime.now(timezone.utc), chat=Chat(id=user_id, type='private'), text='screen')
+        target = message_id or self.session.latest.get(user_id, len(self.session.sent))
+        existing = self.session.messages.get((user_id, target))
+        if existing and existing.reply_markup and '|' not in data:
+            for row in existing.reply_markup.inline_keyboard:
+                for button in row:
+                    if button.callback_data and button.callback_data.startswith(data + '|'):
+                        data = button.callback_data
+        msg = Message(message_id=target, date=datetime.now(timezone.utc), chat=Chat(id=user_id, type='private'), text='screen')
         query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
+
+    async def test_admin_player_list_is_private_and_paginated(self):
+        for user in range(1, 13):
+            self.store.save_profile(user, f'user{user:02}', f'желание{user}', f'стоп{user}')
+        self.store.db.execute("UPDATE participants SET blocked_at='blocked', block_reason='rules', ban_missing=1 WHERE user_id=2")
+        self.store.db.execute("UPDATE participants SET withdrawn_at='withdrawn' WHERE user_id=3")
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (9)')
+        self.store.db.commit()
+        await self.send('/admin', user_id=1)
+        buttons = [(b.text, b.callback_data) for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertIn(('👤 Участники', '1:admin:players:0'), buttons)
+        await self.click('1:admin:players:0', user_id=1)
+        buttons = [(b.text, b.callback_data) for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertIn(('@user02 — исключён', '1:admin:player:view:2:0'), buttons)
+        self.assertIn(('@user03 — вышел', '1:admin:player:view:3:0'), buttons)
+        self.assertIn(('➡️', '1:admin:players:1'), buttons)
+        await self.click('1:admin:players:1', user_id=1)
+        buttons = [(b.text, b.callback_data) for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertIn(('@user12 — участвует', '1:admin:player:view:c:1'), buttons)
+        await self.click('1:admin:player:view:2:0', user_id=1)
+        text = self.session.sent[-1].text
+        for expected in ('ID: 2', 'Ник: @user02', 'Статус: Исключён', 'Причина исключения: Нарушение правил',
+                         'Учитывать несданный подарок: Да', 'Вишлист: желание2', 'Банлист: стоп2'):
+            self.assertIn(expected, text)
+        for outsider in (9, 20):
+            await self.send('/menu', user_id=outsider)
+            self.assertNotIn('👤 Участники', str(self.session.sent[-1].reply_markup))
+            before = len(self.session.sent)
+            await self.click('1:admin:players:0', user_id=outsider)
+            await self.click('1:admin:player:view:2:0', user_id=outsider)
+            await self.click('1:admin:player:edit:wishes', user_id=outsider)
+            await self.send('чужое изменение', user_id=outsider)
+            self.assertFalse(any(isinstance(m, (SendMessage, EditMessageText)) for m in self.session.sent[before:]))
+        self.assertEqual(self.store.participant(2)['wishes'], 'желание2')
+
+    async def test_admin_edits_profiles_after_draw_and_finish(self):
+        now = datetime.now(timezone.utc)
+        for user in (1, 10, 11):
+            self.store.save_profile(user, f'user{user}', 'старое', 'еда')
+        self.store.db.execute('UPDATE game SET drawn_at=?', (now.isoformat(),))
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                  [(1, 11), (11, 10), (10, 1)])
+        self.store.db.commit()
+        await self.click('1:admin:player:view:a:0', user_id=1)
+        before = len(self.session.sent)
+        await self.click('1:admin:player:edit:wishes', user_id=1)
+        await self.send('x' * 801, user_id=1)
+        self.assertIn('до 800', self.session.sent[-1].text)
+        await self.send('x' * 800, user_id=1)
+        self.assertEqual(self.store.participant(10)['wishes'], 'x' * 800)
+        await self.click('1:admin:player:edit:exclusions', user_id=1)
+        await self.send(None, user_id=1, photo=[PhotoSize(file_id='photo', file_unique_id='p', width=1, height=1)])
+        self.assertEqual(self.store.participant(10)['exclusions'], 'еда')
+        await self.click('1:admin:player:clear', user_id=1)
+        self.assertEqual(self.store.participant(10)['exclusions'], '')
+        await self.click('1:admin:player:edit:username', user_id=1)
+        await self.send('неверный ник', user_id=1)
+        self.assertIn('корректный @username', self.session.sent[-1].text)
+        await self.send('@new_name', user_id=1)
+        self.assertEqual(self.store.participant(10)['username'], 'new_name')
+        self.assertFalse(any(isinstance(m, (SendMessage, EditMessageText, SendPhoto)) and m.chat_id in (10, 11)
+                             for m in self.session.sent[before:]))
+        await self.click('1:recipient', user_id=11)
+        self.assertIn('@new_name', self.session.sent[-1].text)
+        self.assertIn('x' * 800, self.session.sent[-1].text)
+        self.assertNotIn('администратор', self.session.sent[-1].text.lower())
+        self.assertTrue(self.store.finish(1, now))
+        await self.click('1:admin:player:view:a:0', user_id=1)
+        await self.click('1:admin:player:edit:wishes', user_id=1)
+        await self.send('после завершения', user_id=1)
+        self.assertEqual(self.store.participant(10)['wishes'], 'после завершения')
+        self.store.db.execute("UPDATE participants SET blocked_at='blocked' WHERE user_id=10")
+        self.store.db.commit()
+        await self.click('1:admin:player:view:a:0', user_id=1)
+        await self.click('1:admin:player:edit:exclusions', user_id=1)
+        await self.send('новый стоп-лист', user_id=1)
+        self.assertEqual(self.store.participant(10)['exclusions'], 'новый стоп-лист')
+        self.assertEqual(self.store.participant(10)['blocked_at'], 'blocked')
+
+    async def test_stale_admin_profile_controls_cannot_edit_other_player(self):
+        for user in (10, 11):
+            self.store.save_profile(user, f'user{user}', 'old', '')
+        await self.click('1:admin:player:view:a:0', user_id=1)
+        screen_id = self.session.last_message_id
+        stale = next(b.callback_data for row in self.session.messages[(1, screen_id)].reply_markup.inline_keyboard
+                     for b in row if b.callback_data.startswith('1:admin:player:edit:wishes|'))
+        await self.click('1:admin:player:view:b:0', user_id=1)
+        await self.click(stale, user_id=1, message_id=screen_id)
+        await self.send('ошибочное изменение', user_id=1)
+        self.assertEqual(self.store.participant(10)['wishes'], 'old')
+        self.assertEqual(self.store.participant(11)['wishes'], 'old')
+        await self.click('1:admin:player:edit:wishes', user_id=1)
+        stale_clear = next(b.callback_data for row in self.session.messages[(1, screen_id)].reply_markup.inline_keyboard
+                           for b in row if b.callback_data.startswith('1:admin:player:clear|'))
+        await self.click('1:menu', user_id=1)
+        await self.click(stale_clear, user_id=1, message_id=screen_id)
+        self.assertEqual(self.store.participant(11)['wishes'], 'old')
+
+    async def test_navigation_and_registration_edit_one_bot_screen(self):
+        await self.send('/start join_1_abcdefghijklmnop')
+        screen_id = self.session.last_message_id
+        before = len(self.session.sent)
+        await self.click('1:reg:accept')
+        self.assertIsInstance(self.session.sent[-1], EditMessageText)
+        self.assertEqual(self.session.sent[-1].message_id, screen_id)
+        await self.send('книга')
+        self.assertIsInstance(self.session.sent[-1], EditMessageText)
+        self.assertEqual(self.session.sent[-1].message_id, screen_id)
+        await self.send('еда')
+        self.assertEqual(self.session.sent[-1].text, 'Анкета сохранена.')
+        await self.send('/menu')
+        self.assertIsInstance(self.session.sent[-1], EditMessageText)
+        self.assertEqual(self.session.sent[-1].message_id, screen_id)
+        await self.click('1:rules')
+        self.assertIsInstance(self.session.sent[-1], EditMessageText)
+        self.assertEqual(self.session.sent[-1].message_id, screen_id)
+        self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+
+    async def test_deleted_and_unchanged_screen_handling(self):
+        await self.send('/menu')
+        screen_id = self.session.last_message_id
+        self.session.unchanged_edits.add((10, screen_id))
+        before = len(self.session.sent)
+        await self.click('1:menu')
+        self.assertEqual(len([m for m in self.session.sent[before:] if isinstance(m, SendMessage)]), 0)
+        self.session.unchanged_edits.remove((10, screen_id))
+        self.session.missing_edits.add((10, screen_id))
+        await self.click('1:rules')
+        self.assertIsInstance(self.session.sent[-1], SendMessage)
+        self.assertIn('Правила игры', self.session.sent[-1].text)
+        new_id = self.session.last_message_id
+        self.assertNotEqual(new_id, screen_id)
+        await self.click('1:guide')
+        self.assertIsInstance(self.session.sent[-1], EditMessageText)
+        self.assertEqual(self.session.sent[-1].message_id, new_id)
+
+    async def test_notification_content_is_not_overwritten(self):
+        now = datetime.now(timezone.utc)
+        for user in (1, 2):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.assertEqual(self.store.draw(now), 'ok')
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now)
+        notification_id = self.session.latest[1]
+        original = self.session.messages[(1, notification_id)].text
+        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
+        await self.send('/menu', user_id=1)
+        before = len(self.session.sent)
+        await self.click(f"1:chat:recipient:{edge['id']:x}", user_id=1, message_id=notification_id)
+        operations = self.session.sent[before:]
+        self.assertFalse(any(isinstance(m, EditMessageText) and m.message_id == notification_id for m in operations))
+        self.assertEqual(self.session.messages[(1, notification_id)].text, original)
+        self.assertTrue(any(isinstance(m, SendMessage) and 'Отправь сообщение' in m.text for m in operations))
+
+    async def test_old_confirmation_on_reused_screen_is_rejected(self):
+        self.store.save_profile(10, 'target10', '', '')
+        await self.click('1:admin:ban', user_id=1)
+        await self.send('target10', user_id=1)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        screen_id = self.session.last_message_id
+        stale = next(b.callback_data for row in self.session.messages[(1, screen_id)].reply_markup.inline_keyboard
+                     for b in row if b.callback_data.startswith('1:admin:ban:confirm:no|'))
+        await self.click('1:menu', user_id=1)
+        await self.click('1:admin:ban', user_id=1)
+        await self.send('target10', user_id=1)
+        await self.click('1:admin:ban:reason:rules', user_id=1)
+        self.assertEqual(self.session.last_message_id, screen_id)
+        await self.click(stale, user_id=1, message_id=screen_id)
+        self.assertIsNone(self.store.participant(10)['blocked_at'])
+        await self.click('1:admin:ban:confirm:no', user_id=1, message_id=screen_id)
+        self.assertIsNotNone(self.store.participant(10)['blocked_at'])
+
+    async def test_ticket_photo_error_remains_visible_on_edited_screen(self):
+        await self.click('1:support:request', user_id=90)
+        await self.send(None, user_id=90, photo=[PhotoSize(file_id='photo', file_unique_id='p', width=1, height=1)])
+        ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
+        await self.send('/mod', user_id=1)
+        screen_id = self.session.last_message_id
+        self.session.fail_target = 1
+        await self.click(f"1:mod:view:{ticket['id']}", user_id=1)
+        self.assertIsInstance(self.session.sent[-1], EditMessageText)
+        self.assertEqual(self.session.sent[-1].message_id, screen_id)
+        self.assertIn('Не удалось показать фото', self.session.sent[-1].text)
+
+    async def test_reveal_confirmation_fits_callback_limit_for_large_ids(self):
+        for user in (1, 2):
+            self.store.save_profile(user, f'user{user}', '', '')
+        round_id = 2**63 - 1
+        edge_id = 2**63 - 2
+        revision = 2**63 - 2
+        self.store.db.execute('UPDATE game SET round_id=?, drawn_at=?', (round_id, datetime.now(timezone.utc).isoformat()))
+        self.store.db.execute('INSERT INTO assignments(id,santa_id,recipient_id,ready,revision) VALUES (?,1,2,1,?)',
+                              (edge_id, revision))
+        self.store.db.commit()
+        prefix = f'{round_id:x}:'
+        await self.click(f'{prefix}gift:reveal:{edge_id:x}:{revision:x}', user_id=1)
+        buttons = [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        self.assertTrue(all(len(data.encode()) <= 64 for data in buttons))
+        await self.click(f'{prefix}gift:confirm', user_id=1)
+        self.assertEqual(self.store.db.execute('SELECT revealed FROM assignments WHERE id=?', (edge_id,)).fetchone()[0], 1)
 
     async def test_draw_reminders_start_three_hours_before_and_reach_late_registrants(self):
         draw_at = datetime(2030, 5, 6, 18, tzinfo=timezone(timedelta(hours=3)))
@@ -271,9 +504,9 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
                         await self.send('user2', user_id=1)
                         await self.click(prefix + 'admin:ban:reason:rules', user_id=1)
                         buttons = [b.callback_data for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
-                        self.assertIn(prefix + 'admin:ban:confirm:yes', buttons)
-                        self.assertIn(prefix + 'admin:ban:confirm:no', buttons)
-                        confirmation = len(self.session.sent)
+                        self.assertTrue(any(b.startswith(prefix + 'admin:ban:confirm:yes|') for b in buttons))
+                        self.assertTrue(any(b.startswith(prefix + 'admin:ban:confirm:no|') for b in buttons))
+                        confirmation = self.session.last_message_id
                         choice = prefix + 'admin:ban:confirm:' + ('yes' if include else 'no')
                         await self.click(choice, user_id=2, message_id=confirmation)
                         await self.click(choice, user_id=1, message_id=confirmation + 1)
@@ -436,13 +669,13 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:reg:edit')
         await self.send('новое')
         await self.click('1:reg:leave')
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         await self.click('1:menu')
         await self.click('1:reg:leave:confirm', message_id=confirmation)
         self.assertEqual(self.store.count(), 1)
         self.assertEqual(self.store.participant(10)['wishes'], 'книга')
         await self.click('1:reg:leave')
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         await self.click('1:reg:leave:confirm', message_id=confirmation + 1)
         self.assertEqual(self.store.count(), 1)
         await self.click('1:reg:leave:confirm', message_id=confirmation)
@@ -475,7 +708,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         for user in (10, 11):
             self.store.save_profile(user, f'user{user}', 'wishes', '')
         await self.click('1:reg:leave', user_id=10)
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         self.assertEqual(self.store.draw(datetime.now(timezone.utc)), 'ok')
         await self.click('1:reg:leave:confirm', user_id=10, message_id=confirmation)
         self.assertIn('только до жеребьёвки', self.session.sent[-1].text)
@@ -566,7 +799,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send('@TARGET10', user_id=2)
         self.assertIn('@target10', self.session.sent[-1].text)
         await self.click('1:mod:ban:reason:rules', user_id=2)
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         await self.click('1:mod:ban:confirm', user_id=2, message_id=confirmation + 1)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM ban_requests').fetchone()[0], 0)
         await self.click('1:mod:ban:confirm', user_id=2, message_id=confirmation)
@@ -728,7 +961,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send('еда', user_id=11)
         before = len(self.session.sent)
         await self.send('/start', user_id=11)
-        messages = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        messages = [m for m in self.session.sent[before:] if isinstance(m, (SendMessage, EditMessageText))]
         self.assertEqual(len(messages), 1)
         self.assertIn('bitSanta', messages[0].text)
 
@@ -996,15 +1229,18 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_skip_and_stale_buttons(self):
         await self.send('/start join_1_abcdefghijklmnop')
-        consent_id = len(self.session.sent)
+        consent_id = self.session.last_message_id
         await self.click('1:reg:accept', message_id=consent_id + 100)
         await self.send('книга')
         self.assertEqual(self.store.count(), 0)
         await self.click('1:reg:accept', message_id=consent_id)
-        wishes_id = len(self.session.sent)
+        wishes_id = self.session.last_message_id
+        stale_skip = next(b.callback_data for row in self.session.messages[(10, wishes_id)].reply_markup.inline_keyboard
+                          for b in row if b.callback_data.startswith('1:reg:skip:wishes|'))
         await self.send('x' * 801)
-        self.assertEqual(self.session.sent[-1].text, 'Расскажи о своих пожеланиях (вишлист).')
-        await self.click('1:reg:skip:wishes', message_id=wishes_id)
+        self.assertIn('до 800 символов', self.session.sent[-1].text)
+        self.assertIn('Расскажи о своих пожеланиях (вишлист).', self.session.sent[-1].text)
+        await self.click(stale_skip, message_id=wishes_id)
         await self.send('книга')
         await self.click('1:reg:skip:exclusions')
         self.assertEqual(self.store.participant(10)['wishes'], 'книга')
@@ -1065,7 +1301,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:admin:draw', user_id=10)
         self.assertIsNone(self.store.game()['drawn_at'])
         await self.click('1:admin:draw', user_id=1)
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         await self.click('1:admin:draw:confirm', user_id=1, message_id=confirmation + 100)
         self.assertIsNone(self.store.game()['drawn_at'])
         await self.click('1:admin:draw:confirm', user_id=1, message_id=confirmation)
@@ -1172,8 +1408,8 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
         eid, recipient = edge['id'], edge['recipient_id']
         async def click_gift(action, revision=None, user=1, message_id=None):
-            suffix = f':{revision:x}' if revision is not None else ''
-            await self.click(f'1:gift:{action}:{eid:x}{suffix}', user_id=user, message_id=message_id)
+            data = '1:gift:confirm' if action == 'confirm' else f"1:gift:{action}:{eid:x}" + (f':{revision:x}' if revision is not None else '')
+            await self.click(data, user_id=user, message_id=message_id)
         def state():
             return self.store.db.execute('SELECT * FROM assignments WHERE id=?', (eid,)).fetchone()
         await click_gift('received', user=recipient)
@@ -1188,12 +1424,12 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state()['received_at'])
         await click_gift('ready', 2)
         await click_gift('reveal', 3)
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         await self.click('1:menu', user_id=1)
         await click_gift('confirm', 3, message_id=confirmation)
         self.assertEqual(state()['revealed'], 0)
         await click_gift('reveal', 3)
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         await click_gift('confirm', 3, message_id=confirmation)
         await click_gift('confirm', 3, message_id=confirmation)
         self.assertEqual(state()['revealed'], 1)
@@ -1229,7 +1465,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:admin:ban', user_id=1)
         await self.send('@USER2', user_id=1)
         await self.click('1:admin:ban:reason:rules', user_id=1)
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirmation)
         await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirmation)
         edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=1').fetchone()
@@ -1270,7 +1506,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
                 await self.send('@USER2' if phase == 'exchange' else 'UsEr2', user_id=1)
                 self.assertIn('@user2', self.session.sent[-1].text)
                 await self.click(prefix + 'admin:ban:reason:rules', user_id=1)
-                confirmation = len(self.session.sent)
+                confirmation = self.session.last_message_id
                 await self.click(prefix + 'admin:ban:confirm:no', user_id=1, message_id=confirmation)
                 self.assertIsNotNone(self.store.participant(2)['blocked_at'])
                 self.assertEqual(self.store.count(), 2)
@@ -1309,7 +1545,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:admin:ban', user_id=1)
         await self.send('user2', user_id=1)
         await self.click('1:admin:ban:reason:rules', user_id=1)
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         self.assertEqual(self.store.draw(now), 'ok')
         await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirmation)
         self.assertIsNotNone(self.store.participant(2)['blocked_at'])
@@ -1331,7 +1567,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send('3', user_id=1)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM moderators').fetchone()[0], 2)
         await self.click('1:admin:mods:revoke:2', user_id=1)
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         await self.click('1:admin:mods:confirm', user_id=1, message_id=confirmation + 100)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM moderators').fetchone()[0], 2)
         await self.click('1:admin:mods:confirm', user_id=1, message_id=confirmation)
@@ -1350,7 +1586,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:support:complaint:recipient', user_id=10)
         before = len(self.session.sent)
         await self.send('Пишет напрямую', user_id=10)
-        outputs = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        outputs = [m for m in self.session.sent[before:] if isinstance(m, (SendMessage, EditMessageText))]
         self.assertEqual([(m.chat_id, m.text) for m in outputs], [(10, 'Жалоба сохранена')])
         ticket = self.store.db.execute('SELECT * FROM tickets').fetchone()
         self.assertEqual(ticket['subject_id'], 11)
@@ -1435,12 +1671,12 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click(f'1:mod:reply:{tid}', user_id=1)
         await self.send('Ответ', user_id=1)
         await self.click('1:admin:finish', user_id=1)
-        cancelled = len(self.session.sent)
+        cancelled = self.session.last_message_id
         await self.click('1:menu', user_id=1)
         await self.click('1:admin:finish:confirm', user_id=1, message_id=cancelled)
         self.assertIsNone(self.store.game()['ended_at'])
         await self.click('1:admin:finish', user_id=1)
-        confirm = len(self.session.sent)
+        confirm = self.session.last_message_id
         await self.click('1:admin:finish:confirm', user_id=1, message_id=confirm)
         self.assertIn('1 из 3', self.session.sent[-1].text)
         self.assertNotIn('@user1', self.session.sent[-1].text)
@@ -1483,12 +1719,12 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send('Ответ', user_id=9)
         await self.click(f'1:tk:r:{token}', user_id=90)
         await self.click('1:admin:reset', user_id=1)
-        old_confirm = len(self.session.sent)
+        old_confirm = self.session.last_message_id
         await self.click('1:menu', user_id=1)
         await self.click('1:admin:reset:confirm', user_id=1, message_id=old_confirm)
         self.assertEqual(self.store.game()['round_id'], 1)
         await self.click('1:admin:reset', user_id=1)
-        confirm = len(self.session.sent)
+        confirm = self.session.last_message_id
         await self.click('1:admin:reset:confirm', user_id=1, message_id=confirm)
         self.assertEqual(self.store.game()['round_id'], 2)
         for table in ('outbox', 'ticket_messages', 'tickets', 'assignments', 'participants'):
@@ -1529,7 +1765,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:admin:ban', user_id=1)
         await self.send('11', user_id=1)
         await self.click('1:admin:ban:reason:unavailable', user_id=1)
-        confirm = len(self.session.sent)
+        confirm = self.session.last_message_id
         await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirm)
         await self.send('только старому адресату', user_id=10)
         self.assertFalse(any(isinstance(m, SendMessage) and 'только старому адресату' in m.text for m in self.session.sent))
@@ -1546,14 +1782,14 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click(f'1:admin:ban:t:{tid}', user_id=1)
         self.assertNotIn('@user12', self.session.sent[-1].text)
         await self.click('1:admin:ban:reason:rules', user_id=1)
-        confirm = len(self.session.sent)
+        confirm = self.session.last_message_id
         await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirm)
         edges = {(r['santa_id'], r['recipient_id']) for r in self.store.db.execute('SELECT * FROM assignments')}
         self.assertEqual(edges, {(10, 13), (13, 10)})
         await self.click('1:admin:ban', user_id=1)
         await self.send('13', user_id=1)
         await self.click('1:admin:ban:reason:rules', user_id=1)
-        confirm = len(self.session.sent)
+        confirm = self.session.last_message_id
         await self.click('1:admin:ban:confirm:no', user_id=1, message_id=confirm)
         self.assertEqual(self.store.count(), 1)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM assignments').fetchone()[0], 0)
@@ -1581,8 +1817,8 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click(f'1:gift:ready:{eid:x}:0', user_id=1)
         await self.click(f'1:gift:received:{eid:x}', user_id=recipient)
         await self.click(f'1:gift:reveal:{eid:x}:2', user_id=1)
-        confirm = len(self.session.sent)
-        await self.click(f'1:gift:confirm:{eid:x}:2', user_id=1, message_id=confirm)
+        confirm = self.session.last_message_id
+        await self.click('1:gift:confirm', user_id=1, message_id=confirm)
         self.assertEqual(self.store.db.execute('SELECT revealed FROM assignments WHERE id=?', (eid,)).fetchone()[0], 1)
 
     async def test_permanent_delivery_error_drops_only_one_chat(self):
@@ -1611,7 +1847,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:reg:accept')
         self.assertIn('закрыты', self.session.sent[-1].text)
         await self.click('1:reg:skip:wishes')
-        self.assertIn('закрыты', self.session.sent[-1].text)
+        self.assertIn('закрыты', self.session.messages[(10, self.session.latest[10])].text)
         await self.click('1:chat:recipient:ffffffffffffffff')
 
     async def test_complaint_about_santa_visibility_and_reply(self):
@@ -1751,7 +1987,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_new_invitation_after_reset(self):
         await self.click('1:admin:reset', user_id=1)
-        confirm = len(self.session.sent)
+        confirm = self.session.last_message_id
         await self.click('1:admin:reset:confirm', user_id=1, message_id=confirm)
         self.assertIn('join_2_abcdefghijklmnop', self.session.sent[-1].text)
         await self.send('/start join_2_abcdefghijklmnop', user_id=10)
@@ -1854,7 +2090,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click(f"1:mod:reply:{ticket['id']}", user_id=9)
         await self.send('Ответ после игры', user_id=9)
         await self.click('1:admin:finish', user_id=1)
-        confirmation = len(self.session.sent)
+        confirmation = self.session.last_message_id
         await self.click('1:admin:finish:confirm', user_id=1, message_id=confirmation)
         await self.send('/mod', user_id=9)
         await self.click(f"1:mod:view:{ticket['id']}", user_id=9)
@@ -1901,7 +2137,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
             if phase == 'ended':
                 self.assertTrue(self.store.finish(round_id, now))
             await self.click(f'{round_id:x}:admin:reset', user_id=1)
-            confirm = len(self.session.sent)
+            confirm = self.session.last_message_id
             await self.click(f'{round_id:x}:admin:reset:confirm', user_id=1, message_id=confirm)
             self.assertEqual(self.store.game()['round_id'], round_id + 1)
             await self.send('/stats', user_id=90)

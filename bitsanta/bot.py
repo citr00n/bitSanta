@@ -4,9 +4,12 @@ from datetime import datetime, timedelta, timezone
 import logging
 import hmac
 import math
+import re
+import secrets
+from types import SimpleNamespace
 
 from aiogram import F, Router
-from aiogram.exceptions import (TelegramAPIError, TelegramNetworkError,
+from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNetworkError,
                                 TelegramRetryAfter, TelegramServerError)
 from aiogram.filters import Command, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
@@ -298,12 +301,20 @@ def make_router(store, settings, bot_username, lock=None):
     router.message.filter(F.chat.type == 'private')
     router.callback_query.filter(F.message.chat.type == 'private')
     forms = {}
+    screens = {}
+
+    def guarded(key):
+        return (key in ('reg:accept', 'gift:confirm', 'admin:player:clear', 'admin:player:back')
+                or key.startswith(('reg:skip:', 'admin:ban:confirm:', 'admin:player:edit:'))
+                or key in ('reg:leave:confirm', 'mod:ban:confirm', 'admin:reset:confirm',
+                           'admin:finish:confirm', 'admin:mods:confirm', 'admin:draw:confirm'))
 
     def keyboard(rows):
         prefix = f"{store.game()['round_id']:x}:"
+        nonce = secrets.token_urlsafe(8) if any(guarded(key) for row in rows for _, key in row) else None
         return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=text, callback_data=prefix + key) for text, key in row]
-            for row in rows])
+            [InlineKeyboardButton(text=text, callback_data=prefix + key + (f'|{nonce}' if guarded(key) else ''))
+             for text, key in row] for row in rows])
 
     def scheduled_draw_at(game):
         draw_at = getattr(settings, 'draw_at', None)
@@ -321,15 +332,43 @@ def make_router(store, settings, bot_username, lock=None):
     def game_rules():
         return GAME_RULES + draw_notice()
 
+    async def _screen(message, text, reply_markup, **kwargs):
+        chat_id = message.chat.id
+        current = screens.get(chat_id)
+        from_user = getattr(message, 'from_user', None)
+        is_callback_message = from_user is None or from_user.is_bot
+        target = current[0] if current and (not is_callback_message or current[0] == message.message_id) else None
+        nonce = next((button.callback_data.rsplit('|', 1)[1]
+                      for row in reply_markup.inline_keyboard for button in row
+                      if button.callback_data and '|' in button.callback_data), None)
+        if target is not None:
+            try:
+                sent = await message.bot.edit_message_text(text, chat_id=chat_id, message_id=target,
+                                                           reply_markup=reply_markup, **kwargs)
+            except TelegramBadRequest as exc:
+                error = exc.message.lower()
+                if 'message is not modified' in error:
+                    sent = SimpleNamespace(message_id=target)
+                elif any(reason in error for reason in ('message to edit not found', "message can't be edited",
+                                                        'there is no text in the message to edit')):
+                    sent = await message.bot.send_message(chat_id, text, reply_markup=reply_markup, **kwargs)
+                else:
+                    raise
+        else:
+            sent = await message.bot.send_message(chat_id, text, reply_markup=reply_markup, **kwargs)
+        screens[chat_id] = (sent.message_id, nonce)
+        return sent
+
     async def _answer(message, text, **kwargs):
         markup = kwargs.pop('reply_markup', None)
-        return await message.answer(text, reply_markup=_with_menu(store, markup), **kwargs)
+        return await _screen(message, text, reply_markup=_with_menu(store, markup), **kwargs)
 
     async def _show_ticket_photo(message, photo_file_id):
         try:
-            await message.answer_photo(photo=photo_file_id, reply_markup=_with_menu(store, None))
+            await message.bot.send_photo(message.chat.id, photo=photo_file_id, reply_markup=_with_menu(store, None))
+            return True
         except TelegramAPIError:
-            await _answer(message, 'Не удалось показать фото. Попробуй открыть тикет ещё раз.')
+            return False
 
     def is_staff(user_id):
         return (user_id == settings.admin_id or
@@ -342,7 +381,7 @@ def make_router(store, settings, bot_username, lock=None):
             label += f' ({count})'
         return label, 'mod:list:o:0'
 
-    async def menu(message, user_id):
+    async def menu(message, user_id, notice=None):
         forms.pop(user_id, None)
         participant = store.participant(user_id)
         game = store.game()
@@ -396,15 +435,19 @@ def make_router(store, settings, bot_username, lock=None):
                 f'📍 Фаза: {phase}\n'
                 f'👥 Участников в игре: {store.count()}\n'
                 f'🎯 Твой получатель: {recipient}{timing}')
-        await message.answer(text, reply_markup=keyboard(rows))
+        await _screen(message, (notice + '\n\n' if notice else '') + text, reply_markup=keyboard(rows))
 
-    async def game_guide(message):
-        await _answer(message, GAME_GUIDE + draw_notice(), parse_mode='Markdown')
+    async def game_guide(message, standalone=False):
+        text = GAME_GUIDE + draw_notice()
+        if standalone:
+            await message.answer(text, parse_mode='Markdown', reply_markup=_with_menu(store, None))
+        else:
+            await _answer(message, text, parse_mode='Markdown')
 
-    async def field(message, form):
+    async def field(message, form, error=None):
         label = ('Расскажи о своих пожеланиях (вишлист).' if form['stage'] == 'wishes'
                  else 'Что не стоит дарить (банлист)? Например, сладости, печенье или любая еда.')
-        sent = await _answer(message, label, reply_markup=keyboard([
+        sent = await _answer(message, (error + '\n\n' if error else '') + label, reply_markup=keyboard([
             [('➖ Ничего не указывать', 'reg:skip:' + form['stage'])], [('↩️ В меню', 'menu')]]))
         form['message_id'] = sent.message_id
 
@@ -418,7 +461,8 @@ def make_router(store, settings, bot_username, lock=None):
         forms.pop(user, None)
         participant = store.participant(user)
         if participant is None or (participant['withdrawn_at'] is not None and participant['blocked_at'] is None):
-            await game_guide(message)
+            screens.pop(message.chat.id, None)
+            await game_guide(message, standalone=True)
         parts = (message.text or '').split(maxsplit=1)
         if len(parts) == 2:
             expected = f"join_{store.game()['round_id']:x}_{settings.invite_code}"
@@ -431,7 +475,8 @@ def make_router(store, settings, bot_username, lock=None):
                 else:
                     await menu(message, user)
                 return
-            await _answer(message, 'Ссылка или токен недействительны. Возьми актуальные данные у организатора.')
+            await menu(message, user, notice='Ссылка или токен недействительны. Возьми актуальные данные у организатора.')
+            return
         await menu(message, user)
 
     @router.message(Command('menu'))
@@ -487,12 +532,70 @@ def make_router(store, settings, bot_username, lock=None):
         rows = [[('🎲 Запустить жеребьёвку', 'admin:draw')],
                 [('🏁 Завершить игру / Итоги', 'admin:finish')],
                 [('🧹 Сбросить игру', 'admin:reset')]]
+        rows.append([('👤 Участники', 'admin:players:0')])
         rows.append([('👥 Модераторы', 'admin:mods:0')])
         rows.append([ticket_queue_button(settings.admin_id)])
         rows.append([('🚫 Исключить участника', 'admin:ban')])
         pending = store.db.execute('SELECT COUNT(*) FROM ban_requests WHERE resolved_at IS NULL').fetchone()[0]
         rows.append([(f'🚫 Запросы на исключение ({pending})', 'admin:ban:requests:0')])
         await _answer(message, f'Участников: {store.count()}\nСтатус: {status}\nТокен регистрации: {settings.invite_code}\n{link}', reply_markup=keyboard(rows))
+
+    async def admin_players_screen(message, page):
+        players = store.db.execute('''SELECT user_id,username,blocked_at,withdrawn_at FROM participants
+            ORDER BY username='', lower(username), user_id LIMIT 11 OFFSET ?''', (page * 10,)).fetchall()
+        rows = []
+        for person in players[:10]:
+            name = '@' + person['username'] if person['username'] else f"ID {person['user_id']}"
+            status = 'исключён' if person['blocked_at'] else 'вышел' if person['withdrawn_at'] else 'участвует'
+            rows.append([(f'{name} — {status}', f"admin:player:view:{person['user_id']:x}:{page:x}")])
+        nav = []
+        if page:
+            nav.append(('⬅️', f'admin:players:{page-1:x}'))
+        if len(players) > 10:
+            nav.append(('➡️', f'admin:players:{page+1:x}'))
+        if nav:
+            rows.append(nav)
+        rows.append([('↩️ К администрированию', 'admin:menu')])
+        await _answer(message, 'Участники игры' if players else 'Участников нет.', reply_markup=keyboard(rows))
+
+    async def admin_player_screen(message, user, target_id, page, notice=None):
+        person = store.participant(target_id)
+        if person is None:
+            forms.pop(user, None)
+            await _answer(message, 'Участник не найден.')
+            return
+        status = 'Исключён' if person['blocked_at'] else 'Вышел' if person['withdrawn_at'] else 'Участвует'
+        username = '@' + person['username'] if person['username'] else 'Не указан'
+        details = ''
+        if person['blocked_at']:
+            reason = {'unavailable': 'Не может получить или вручить подарок',
+                      'rules': 'Нарушение правил'}.get(person['block_reason'], 'Не указана')
+            missing = {0: 'Нет', 1: 'Да'}.get(person['ban_missing'], 'Неизвестно для старого исключения')
+            details = f"\nПричина исключения: {reason}\nУчитывать несданный подарок: {missing}"
+        text = (f"ID: {person['user_id']}\nНик: {username}\nСтатус: {status}{details}\n\n"
+                f"Вишлист: {person['wishes'] or 'Не указан'}\n\n"
+                f"Банлист: {person['exclusions'] or 'Не указан'}")
+        if notice:
+            text = notice + '\n\n' + text
+        sent = await _answer(message, text, reply_markup=keyboard([
+            [('✏️ Изменить ник', 'admin:player:edit:username')],
+            [('✏️ Изменить вишлист', 'admin:player:edit:wishes')],
+            [('✏️ Изменить банлист', 'admin:player:edit:exclusions')],
+            [('↩️ К участникам', f'admin:players:{page:x}')]]))
+        forms[user] = {'stage': 'admin_player_view', 'target_id': target_id, 'page': page,
+                       'round_id': store.game()['round_id'], 'message_id': sent.message_id}
+
+    async def admin_player_edit_screen(message, form, error=None):
+        field = form['field']
+        if field == 'username':
+            prompt = 'Пришли новый @username. Изменится только ник в боте, не в Telegram.'
+        else:
+            prompt = ('Пришли новый вишлист (до 800 символов).' if field == 'wishes'
+                      else 'Пришли новый банлист (до 800 символов).')
+        rows = [[('➖ Очистить', 'admin:player:clear')]] if field != 'username' else []
+        rows.append([('↩️ К участнику', 'admin:player:back')])
+        sent = await _answer(message, (error + '\n\n' if error else '') + prompt, reply_markup=keyboard(rows))
+        form['message_id'] = sent.message_id
 
     async def results_screen(message, page=0):
         if not store.game()['ended_at']:
@@ -611,8 +714,7 @@ def make_router(store, settings, bot_username, lock=None):
         else:
             rows.append([('🚫 Запросить исключение', f"mod:ban:t:{ticket['id']}")])
         rows.append([('↩️ К тикетам', 'mod:list:o:0')])
-        if ticket['photo_file_id']:
-            await _show_ticket_photo(message, ticket['photo_file_id'])
+        photo_error = (ticket['photo_file_id'] and not await _show_ticket_photo(message, ticket['photo_file_id']))
         identity = ''
         if user_id == settings.admin_id:
             reporter = '@' + ticket['reporter_username'] if ticket['reporter_username'] else None
@@ -629,7 +731,10 @@ def make_router(store, settings, bot_username, lock=None):
             else:
                 identity = (f"\nАвтор жалобы: {reporter or 'ник неизвестен или не установлен'}"
                             f"\nЖалоба на: {subject or 'ник неизвестен или не установлен'}")
-        await _answer(message, f"Тикет №{ticket['id']}\n{label}\n{state}{identity}\n\n{ticket['reason']}\n\n{ANONYMITY_REMINDER}",
+        text = f"Тикет №{ticket['id']}\n{label}\n{state}{identity}\n\n{ticket['reason']}\n\n{ANONYMITY_REMINDER}"
+        if photo_error:
+            text += '\n\nНе удалось показать фото. Попробуй открыть тикет ещё раз.'
+        await _answer(message, text,
                              reply_markup=keyboard(rows))
 
     def subject_ticket(token, user):
@@ -662,8 +767,8 @@ def make_router(store, settings, bot_username, lock=None):
         text = ('Твоё обращение:\n' + ticket['reason']) if ticket['kind'] == 'request' else 'Диалог с модерацией'
         text += '\n\nЗакрыт' if ticket['closed_at'] else '\n\nОткрыт'
         text += '\n\n' + ANONYMITY_REMINDER
-        if ticket['kind'] == 'request' and ticket['photo_file_id']:
-            await _show_ticket_photo(message, ticket['photo_file_id'])
+        if ticket['kind'] == 'request' and ticket['photo_file_id'] and not await _show_ticket_photo(message, ticket['photo_file_id']):
+            text += '\n\nНе удалось показать фото. Попробуй открыть тикет ещё раз.'
         rows = [[('📜 История', f'tk:h:{token}:0')]]
         if not ticket['closed_at']:
             rows.append([('Ответить модерации', f'tk:r:{token}')])
@@ -680,8 +785,8 @@ def make_router(store, settings, bot_username, lock=None):
             return
         text = (('Модерация' if item['side'] == 'staff' else 'Пользователь') + '\n\n' + item['body']) if item else 'История пуста'
         text += '\n\n' + ANONYMITY_REMINDER
-        if item and item['photo_file_id']:
-            await _show_ticket_photo(message, item['photo_file_id'])
+        if item and item['photo_file_id'] and not await _show_ticket_photo(message, item['photo_file_id']):
+            text += '\n\nНе удалось показать фото. Попробуй открыть тикет ещё раз.'
         base = f"mod:h:{ticket['id']}:" if staff else f"tk:h:{ticket['subject_token']}:"
         encode = str if staff else lambda n: f'{n:x}'
         nav = []
@@ -720,8 +825,7 @@ def make_router(store, settings, bot_username, lock=None):
             return
         username = message.from_user.username
         if not username:
-            await _answer(message, 'Установи @username в Telegram и вернись к этому шагу.')
-            await field(message, form)
+            await field(message, form, error='Установи @username в Telegram и вернись к этому шагу.')
             return
         if store.save_profile(user, username, form['wishes'], value):
             forms.pop(user, None)
@@ -740,6 +844,16 @@ def make_router(store, settings, bot_username, lock=None):
             return
         if round_hex != f"{store.game()['round_id']:x}":
             await _answer(query.message, 'Эта кнопка относится к прошлой игре. Открой /start.')
+            return
+        key, separator, nonce = key.partition('|')
+        if guarded(key) and (not separator or screens.get(query.message.chat.id) != (query.message.message_id, nonce)):
+            return
+        if key == 'gift:confirm':
+            form = forms.get(user, {})
+            if form.get('stage') != 'reveal_confirm' or form.get('message_id') != query.message.message_id:
+                return
+            key = f"gift:confirm:{form['edge_id']:x}:{form['revision']:x}"
+        elif key.startswith('gift:confirm:'):
             return
         if key == 'menu':
             await menu(query.message, user)
@@ -989,6 +1103,49 @@ def make_router(store, settings, bot_username, lock=None):
             except ValueError:
                 return
             await results_screen(query.message, page)
+        elif key.startswith('admin:players:') and user == settings.admin_id:
+            try:
+                page = int(key.removeprefix('admin:players:'), 16)
+                if page < 0 or page >= 2**31:
+                    return
+            except ValueError:
+                return
+            forms.pop(user, None)
+            await admin_players_screen(query.message, page)
+        elif key.startswith('admin:player:view:') and user == settings.admin_id:
+            try:
+                raw_id, raw_page = key.removeprefix('admin:player:view:').split(':')
+                target_id, page = int(raw_id, 16), int(raw_page, 16)
+                if not 1 <= target_id < 2**63 or not 0 <= page < 2**31:
+                    return
+            except ValueError:
+                return
+            forms.pop(user, None)
+            await admin_player_screen(query.message, user, target_id, page)
+        elif key.startswith('admin:player:edit:') and user == settings.admin_id:
+            form = forms.get(user, {})
+            profile_field = key.removeprefix('admin:player:edit:')
+            if (form.get('stage') != 'admin_player_view' or form.get('message_id') != query.message.message_id
+                    or profile_field not in ('username', 'wishes', 'exclusions')):
+                return
+            form.update(stage='admin_player_edit', field=profile_field)
+            await admin_player_edit_screen(query.message, form)
+        elif key == 'admin:player:back' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if form.get('stage') != 'admin_player_edit' or form.get('message_id') != query.message.message_id:
+                return
+            await admin_player_screen(query.message, user, form['target_id'], form['page'])
+        elif key == 'admin:player:clear' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if (form.get('stage') != 'admin_player_edit' or form.get('message_id') != query.message.message_id
+                    or form.get('field') not in ('wishes', 'exclusions')):
+                return
+            forms.pop(user, None)
+            changed = store.update_player(form['target_id'], form['field'], '', form['round_id'])
+            if changed:
+                await admin_player_screen(query.message, user, form['target_id'], form['page'], 'Анкета обновлена.')
+            else:
+                await _answer(query.message, 'Участник не найден или игра изменилась.')
         elif key == 'admin:mods:add' and user == settings.admin_id:
             forms[user] = {'stage': 'mod_add', 'round_id': store.game()['round_id']}
             await _answer(query.message, 'Пришли числовой ID из /id.',
@@ -1112,7 +1269,7 @@ def make_router(store, settings, bot_username, lock=None):
                 if (edge and edge['santa_id'] == user and edge['ready'] and not edge['revealed']
                         and edge['revision'] == revision and chat_target(store, edge_id, 'recipient', user)):
                     sent = await _answer(query.message, 'Получатель увидит твой @ник. Отменить раскрытие нельзя.',
-                        reply_markup=keyboard([[('✅ Да, раскрыть', f'gift:confirm:{edge_id:x}:{revision:x}')],
+                        reply_markup=keyboard([[('✅ Да, раскрыть', 'gift:confirm')],
                                                [('↩️ В меню', 'menu')]]))
                     forms[user] = {'stage': 'reveal_confirm', 'message_id': sent.message_id,
                                    'edge_id': edge_id, 'revision': revision}
@@ -1178,8 +1335,7 @@ def make_router(store, settings, bot_username, lock=None):
             async with lock:
                 changed = store.withdraw(user, form['round_id'], datetime.now(timezone.utc))
             if changed:
-                await _answer(query.message, 'Ты вышел из игры. До жеребьёвки можно зарегистрироваться снова.')
-                await menu(query.message, user)
+                await menu(query.message, user, notice='Ты вышел из игры. До жеребьёвки можно зарегистрироваться снова.')
             else:
                 await _answer(query.message, 'Выйти из игры можно только до жеребьёвки, пока ты участвуешь.')
         elif (key == 'reg:accept' or key.startswith('reg:skip:')) and store.game()['drawn_at'] is not None:
@@ -1225,8 +1381,7 @@ def make_router(store, settings, bot_username, lock=None):
             form['stage'] = 'exclusions'
             await field(query.message, form)
         elif not query.from_user.username:
-            await _answer(query.message, 'Установи @username в Telegram и вернись к этому шагу.')
-            await field(query.message, form)
+            await field(query.message, form, error='Установи @username в Telegram и вернись к этому шагу.')
         else:
             saved = store.save_profile(user, query.from_user.username, form['wishes'], '')
             forms.pop(user, None)
@@ -1237,6 +1392,27 @@ def make_router(store, settings, bot_username, lock=None):
         user = message.from_user.id
         form = forms.get(user)
         if not form:
+            return
+        if form.get('stage') == 'admin_player_edit':
+            if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
+                forms.pop(user, None)
+                return
+            value = (message.text or '').strip()
+            if form['field'] == 'username':
+                value = value.removeprefix('@')
+                valid = re.fullmatch(r'[A-Za-z0-9_]{1,32}', value) is not None
+                error = 'Пришли корректный @username длиной до 32 символов.'
+            else:
+                valid = bool(value) and len(value) <= 800
+                error = 'Пришли непустой текст до 800 символов или выбери «Очистить».'
+            if not valid:
+                await admin_player_edit_screen(message, form, error=error)
+                return
+            forms.pop(user, None)
+            if store.update_player(form['target_id'], form['field'], value, form['round_id']):
+                await admin_player_screen(message, user, form['target_id'], form['page'], 'Анкета обновлена.')
+            else:
+                await _answer(message, 'Участник не найден или игра изменилась.')
             return
         if form.get('stage') == 'reg_token':
             game = store.game()
@@ -1374,8 +1550,7 @@ def make_router(store, settings, bot_username, lock=None):
             return
         text = (message.text or '').strip()
         if not text or len(text) > 800:
-            await _answer(message, 'Введи непустой текст длиной до 800 символов или выбери пропуск.')
-            await field(message, form)
+            await field(message, form, error='Введи непустой текст длиной до 800 символов или выбери пропуск.')
             return
         await advance(message, user, text)
 
