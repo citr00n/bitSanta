@@ -572,6 +572,7 @@ def make_router(store, settings, bot_username, lock=None):
             nav.append(('➡️', f'admin:players:{page+1:x}'))
         if nav:
             rows.append(nav)
+        rows.append([('🔎 Поиск участника', 'admin:players:search')])
         rows.append([('↩️ К администрированию', 'admin:menu')])
         await _answer(message, 'Участники игры' if players else 'Участников нет.', reply_markup=keyboard(rows))
 
@@ -589,7 +590,20 @@ def make_router(store, settings, bot_username, lock=None):
                       'rules': 'Нарушение правил'}.get(person['block_reason'], 'Не указана')
             missing = {0: 'Нет', 1: 'Да'}.get(person['ban_missing'], 'Неизвестно для старого исключения')
             details = f"\nПричина исключения: {reason}\nУчитывать несданный подарок: {missing}"
+        assignments = store.db.execute('''SELECT 'santa' AS role, p.user_id, p.username, p.blocked_at
+            FROM assignments a JOIN participants p ON p.user_id=a.santa_id WHERE a.recipient_id=?
+            UNION ALL
+            SELECT 'recipient' AS role, p.user_id, p.username, p.blocked_at
+            FROM assignments a JOIN participants p ON p.user_id=a.recipient_id WHERE a.santa_id=?''',
+            (target_id, target_id)).fetchall()
+        names = {}
+        for assignment in assignments:
+            name = ('@' + assignment['username'] + f" (ID: {assignment['user_id']})"
+                    if assignment['username'] else f"ID: {assignment['user_id']}")
+            names[assignment['role']] = name + (' — исключён' if assignment['blocked_at'] else '')
         text = (f"ID: {person['user_id']}\nНик: {username}\nСтатус: {status}{details}\n\n"
+                f"Санта: {names.get('santa', 'Не назначен')}\n"
+                f"Получатель: {names.get('recipient', 'Не назначен')}\n\n"
                 f"Вишлист: {person['wishes'] or 'Не указан'}\n\n"
                 f"Банлист: {person['exclusions'] or 'Не указан'}")
         if notice:
@@ -1122,6 +1136,10 @@ def make_router(store, settings, bot_username, lock=None):
             except ValueError:
                 return
             await results_screen(query.message, page)
+        elif key == 'admin:players:search' and user == settings.admin_id:
+            forms[user] = {'stage': 'admin_player_search', 'round_id': store.game()['round_id']}
+            await _answer(query.message, 'Пришли точный @username или числовой Telegram ID участника.',
+                          reply_markup=keyboard([[('↩️ К участникам', 'admin:players:0')]]))
         elif key.startswith('admin:players:') and user == settings.admin_id:
             try:
                 page = int(key.removeprefix('admin:players:'), 16)
@@ -1452,6 +1470,34 @@ def make_router(store, settings, bot_username, lock=None):
         user = message.from_user.id
         form = forms.get(user)
         if not form:
+            return
+        if form.get('stage') == 'admin_player_search':
+            if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
+                forms.pop(user, None)
+                return
+            value = (message.text or '').strip()
+            if value.isascii() and value.isdecimal() and len(value) <= 19 and 1 <= int(value) < 2**63:
+                matches = store.db.execute('SELECT user_id, username FROM participants WHERE user_id=?',
+                                           (int(value),)).fetchall()
+            else:
+                name = value.removeprefix('@')
+                matches = (store.db.execute('''SELECT user_id, username FROM participants
+                    WHERE username=? COLLATE NOCASE ORDER BY user_id LIMIT 11''', (name,)).fetchall()
+                    if re.fullmatch(r'[A-Za-z0-9_]{1,32}', name) else [])
+            if len(matches) == 1:
+                forms.pop(user, None)
+                await admin_player_screen(message, user, matches[0]['user_id'], 0)
+            elif matches:
+                rows = [[(f"@{person['username']} — ID {person['user_id']}",
+                          f"admin:player:view:{person['user_id']:x}:0")] for person in matches[:10]]
+                rows.append([('↩️ К участникам', 'admin:players:0')])
+                text = 'Найдено несколько участников. Выбери нужного или пришли точный ID.'
+                if len(matches) > 10:
+                    text += ' Показаны первые 10.'
+                await _answer(message, text, reply_markup=keyboard(rows))
+            else:
+                await _answer(message, 'Участник не найден. Пришли точный @username или числовой Telegram ID.',
+                              reply_markup=keyboard([[('↩️ К участникам', 'admin:players:0')]]))
             return
         if form.get('stage') == 'announcement_input':
             if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
