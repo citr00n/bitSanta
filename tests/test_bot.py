@@ -222,13 +222,32 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.sent[-1].message_id, screen_id)
         await self.send('еда')
         self.assertEqual(self.session.sent[-1].text, 'Анкета сохранена.')
+        self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
         await self.send('/menu')
-        self.assertIsInstance(self.session.sent[-1], EditMessageText)
-        self.assertEqual(self.session.sent[-1].message_id, screen_id)
+        self.assertIsInstance(self.session.sent[-1], SendMessage)
+        new_id = self.session.last_message_id
+        self.assertNotEqual(new_id, screen_id)
         await self.click('1:rules')
         self.assertIsInstance(self.session.sent[-1], EditMessageText)
-        self.assertEqual(self.session.sent[-1].message_id, screen_id)
-        self.assertFalse(any(isinstance(m, SendMessage) for m in self.session.sent[before:]))
+        self.assertEqual(self.session.sent[-1].message_id, new_id)
+
+    async def test_commands_open_new_screens_when_old_history_is_hidden(self):
+        self.store.save_profile(1, 'user1', '', '')
+        await self.send('/menu', user_id=1)
+        for command in ('/start', '/menu', '/help', '/id', '/stats', '/support', '/mod', '/admin'):
+            with self.subTest(command=command):
+                old_id = self.session.latest[1]
+                self.assertIn((1, old_id), self.session.messages)
+                before = len(self.session.sent)
+                await self.send(command, user_id=1)
+                operations = self.session.sent[before:]
+                self.assertTrue(any(isinstance(m, SendMessage) for m in operations))
+                self.assertFalse(any(isinstance(m, EditMessageText) for m in operations))
+                self.assertNotEqual(self.session.latest[1], old_id)
+                screen_id = self.session.latest[1]
+                await self.click('1:menu', user_id=1)
+                self.assertIsInstance(self.session.sent[-1], EditMessageText)
+                self.assertEqual(self.session.sent[-1].message_id, screen_id)
 
     async def test_deleted_and_unchanged_screen_handling(self):
         await self.send('/menu')

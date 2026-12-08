@@ -337,7 +337,9 @@ def make_router(store, settings, bot_username, lock=None):
         current = screens.get(chat_id)
         from_user = getattr(message, 'from_user', None)
         is_callback_message = from_user is None or from_user.is_bot
-        target = current[0] if current and (not is_callback_message or current[0] == message.message_id) else None
+        is_command = not is_callback_message and (getattr(message, 'text', None) or '').startswith('/')
+        target = (current[0] if current and not is_command
+                  and (not is_callback_message or current[0] == message.message_id) else None)
         nonce = next((button.callback_data.rsplit('|', 1)[1]
                       for row in reply_markup.inline_keyboard for button in row
                       if button.callback_data and '|' in button.callback_data), None)
