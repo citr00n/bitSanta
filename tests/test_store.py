@@ -53,6 +53,8 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual(message['body'], 'Старый ответ')
                 self.assertIn('ban_request_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
                 self.assertIn('draw_reminder_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
+                self.assertIn('announcement_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
+                self.assertEqual(store.enqueue_announcement('Новость', 1, now), 1)
                 self.assertIsNone(store.participant(9)['withdrawn_at'])
                 self.assertIsNone(store.participant(9)['ban_missing'])
                 self.assertEqual(store.participant(9)['wishes'], 'Пожелание')
@@ -67,7 +69,39 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual(store.db.execute('SELECT photo_file_id FROM tickets WHERE subject_id=91').fetchone()[0], 'initial-photo')
                 self.assertEqual(store.db.execute('SELECT photo_file_id FROM ticket_messages WHERE body=?', ('Фото',)).fetchone()[0], 'reply-photo')
                 self.assertEqual([row['kind'] for row in store.db.execute('SELECT * FROM outbox ORDER BY id')],
-                                 ['ticket_staff_photo', 'ticket_staff'])
+                                 ['announcement', 'ticket_staff_photo', 'ticket_staff'])
+            finally:
+                store.close()
+
+    def test_announcements_persist_for_active_recipients_and_reset(self):
+        now = datetime.fromisoformat('2026-12-20T18:00:00+03:00')
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'announcements.sqlite3')
+            store = GameStore(path)
+            try:
+                self.assertEqual(store.enqueue_announcement('Nobody', 1, now), 0)
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM announcements').fetchone()[0], 0)
+                for user in range(1, 5):
+                    store.save_profile(user, f'user{user}', '', '')
+                self.assertTrue(store.withdraw(3, 1, now))
+                self.assertTrue(store.exclude(4, 'rules', 1, now))
+                self.assertIsNone(store.enqueue_announcement('Stale', 2, now))
+                self.assertEqual(store.enqueue_announcement('Общее сообщение', 1, now), 2)
+            finally:
+                store.close()
+            store = GameStore(path)
+            try:
+                announcements = store.db.execute('SELECT * FROM announcements').fetchall()
+                self.assertEqual(len(announcements), 1)
+                self.assertEqual(announcements[0]['body'], 'Общее сообщение')
+                rows = store.db.execute("SELECT * FROM outbox WHERE kind='announcement' ORDER BY target_id").fetchall()
+                self.assertEqual([row['target_id'] for row in rows], [1, 2])
+                self.assertEqual({row['announcement_id'] for row in rows}, {announcements[0]['id']})
+                self.assertEqual({row['not_before'] for row in rows}, {'2026-12-20T15:00:00+00:00'})
+                self.assertTrue(store.reset(1, None))
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM announcements').fetchone()[0], 0)
+                self.assertIsNone(store.enqueue_announcement('Old round', 1, now))
             finally:
                 store.close()
 

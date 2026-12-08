@@ -222,7 +222,7 @@ async def process_cycle(store, settings, bot, lock, now):
         async with lock:
             row = store.db.execute('''SELECT o.* FROM outbox o
                 WHERE o.not_before <= ? AND o.kind IN ('draw','ready','unready','reveal',
-                    'player_blocked','recipient_left','santa_left','ticket_staff','ticket_staff_photo','ban_request','draw_reminder')
+                    'player_blocked','recipient_left','santa_left','ticket_staff','ticket_staff_photo','ban_request','draw_reminder','announcement')
                 AND NOT EXISTS (SELECT 1 FROM outbox prev
                     WHERE prev.target_id=o.target_id AND prev.id<o.id)
                 ORDER BY o.id LIMIT 1''', (now.isoformat(),)).fetchone()
@@ -259,6 +259,12 @@ async def process_cycle(store, settings, bot, lock, now):
                             'До неё можно отменить участие через главное меню.', None)
                 else:
                     card = None
+            elif row['kind'] == 'announcement':
+                announcement = store.db.execute('''SELECT a.body FROM announcements a
+                    JOIN participants p ON p.user_id=?
+                    WHERE a.id=? AND p.blocked_at IS NULL AND p.withdrawn_at IS NULL''',
+                    (row['target_id'], row['announcement_id'])).fetchone()
+                card = ('📢 Объявление\n\n' + announcement['body'], None) if announcement else None
             elif row['kind'] == 'ban_request':
                 card = ban_request_card(store, row['ban_request_id'])
             else:
@@ -267,7 +273,9 @@ async def process_cycle(store, settings, bot, lock, now):
                 if photo:
                     await bot.send_photo(row['target_id'], photo=photo, reply_markup=_with_menu(store, card[1]))
                 elif card is not None:
-                    await bot.send_message(row['target_id'], card[0], reply_markup=_with_menu(store, card[1]))
+                    options = ({'parse_mode': None, 'link_preview_options': LinkPreviewOptions(is_disabled=True)}
+                               if row['kind'] == 'announcement' else {})
+                    await bot.send_message(row['target_id'], card[0], reply_markup=_with_menu(store, card[1]), **options)
             except TelegramRetryAfter as exc:
                 retry = now + timedelta(seconds=max(1, exc.retry_after))
                 store.db.execute('UPDATE outbox SET not_before=? WHERE id=?', (retry.isoformat(), row['id']))
@@ -286,6 +294,10 @@ async def process_cycle(store, settings, bot, lock, now):
                         store.db.execute('DELETE FROM draw_reminders WHERE id=? AND delivered=0', (row['draw_reminder_id'],))
                     else:
                         store.db.execute('UPDATE draw_reminders SET delivered=1 WHERE id=?', (row['draw_reminder_id'],))
+            if row['kind'] == 'announcement':
+                store.db.execute('''DELETE FROM announcements WHERE id=?
+                    AND NOT EXISTS (SELECT 1 FROM outbox WHERE announcement_id=?)''',
+                    (row['announcement_id'], row['announcement_id']))
             store.db.commit()
 
 
@@ -304,8 +316,9 @@ def make_router(store, settings, bot_username, lock=None):
     screens = {}
 
     def guarded(key):
-        return (key in ('reg:accept', 'gift:confirm', 'admin:player:clear', 'admin:player:back')
-                or key.startswith(('reg:skip:', 'admin:ban:confirm:', 'admin:player:edit:'))
+        return (key in ('reg:accept', 'gift:confirm', 'admin:player:clear', 'admin:player:back',
+                        'admin:player:ban', 'admin:announce:send')
+                or key.startswith(('reg:skip:', 'admin:ban:confirm:', 'admin:ban:reason:', 'admin:player:edit:'))
                 or key in ('reg:leave:confirm', 'mod:ban:confirm', 'admin:reset:confirm',
                            'admin:finish:confirm', 'admin:mods:confirm', 'admin:draw:confirm'))
 
@@ -391,6 +404,7 @@ def make_router(store, settings, bot_username, lock=None):
         if participant is None or (participant['withdrawn_at'] is not None and participant['blocked_at'] is None):
             rows.append([('🎄 Участвовать', 'reg:join')])
         elif participant['blocked_at'] is None and game['drawn_at'] is None:
+            rows.append([('📋 Моя анкета', 'reg:view')])
             rows.append([('✏️ Изменить пожелания', 'reg:edit')])
             rows.append([('🚪 Выйти из игры', 'reg:leave')])
         rows.extend([[('📘 Как играть', 'guide')],
@@ -535,6 +549,7 @@ def make_router(store, settings, bot_username, lock=None):
                 [('🏁 Завершить игру / Итоги', 'admin:finish')],
                 [('🧹 Сбросить игру', 'admin:reset')]]
         rows.append([('👤 Участники', 'admin:players:0')])
+        rows.append([('📢 Объявление участникам', 'admin:announce')])
         rows.append([('👥 Модераторы', 'admin:mods:0')])
         rows.append([ticket_queue_button(settings.admin_id)])
         rows.append([('🚫 Исключить участника', 'admin:ban')])
@@ -579,11 +594,13 @@ def make_router(store, settings, bot_username, lock=None):
                 f"Банлист: {person['exclusions'] or 'Не указан'}")
         if notice:
             text = notice + '\n\n' + text
-        sent = await _answer(message, text, reply_markup=keyboard([
-            [('✏️ Изменить ник', 'admin:player:edit:username')],
-            [('✏️ Изменить вишлист', 'admin:player:edit:wishes')],
-            [('✏️ Изменить банлист', 'admin:player:edit:exclusions')],
-            [('↩️ К участникам', f'admin:players:{page:x}')]]))
+        rows = [[('✏️ Изменить ник', 'admin:player:edit:username')],
+                [('✏️ Изменить вишлист', 'admin:player:edit:wishes')],
+                [('✏️ Изменить банлист', 'admin:player:edit:exclusions')]]
+        if person['blocked_at'] is None:
+            rows.append([('🚫 Исключить участника', 'admin:player:ban')])
+        rows.append([('↩️ К участникам', f'admin:players:{page:x}')])
+        sent = await _answer(message, text, reply_markup=keyboard(rows))
         forms[user] = {'stage': 'admin_player_view', 'target_id': target_id, 'page': page,
                        'round_id': store.game()['round_id'], 'message_id': sent.message_id}
 
@@ -1124,6 +1141,17 @@ def make_router(store, settings, bot_username, lock=None):
                 return
             forms.pop(user, None)
             await admin_player_screen(query.message, user, target_id, page)
+        elif key == 'admin:player:ban' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if form.get('stage') != 'admin_player_view' or form.get('message_id') != query.message.message_id:
+                return
+            person = store.participant(form['target_id'])
+            if person is None or person['blocked_at'] is not None:
+                forms.pop(user, None)
+                await _answer(query.message, 'Исключение недоступно или участник не найден.')
+                return
+            label = '@' + person['username'] if person['username'] else f"ID {person['user_id']}"
+            await ban_reason_screen(query.message, user, person, label)
         elif key.startswith('admin:player:edit:') and user == settings.admin_id:
             form = forms.get(user, {})
             profile_field = key.removeprefix('admin:player:edit:')
@@ -1180,6 +1208,24 @@ def make_router(store, settings, bot_username, lock=None):
                 return
             forms.pop(user, None)
             await moderators_screen(query.message, page)
+        elif key == 'admin:announce' and user == settings.admin_id:
+            forms[user] = {'stage': 'announcement_input', 'round_id': store.game()['round_id']}
+            await _answer(query.message, 'Пришли текст объявления для всех активных участников (до 3000 символов).',
+                          reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
+        elif key == 'admin:announce:send' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if form.get('stage') != 'announcement_confirm' or form.get('message_id') != query.message.message_id:
+                return
+            forms.pop(user, None)
+            async with lock:
+                count = store.enqueue_announcement(form['body'], form['round_id'], datetime.now(timezone.utc))
+            if count is None:
+                text = 'Игра изменилась. Открой администрирование заново.'
+            elif count == 0:
+                text = 'Нет активных участников. Объявление не отправлено.'
+            else:
+                text = f'Объявление поставлено в очередь для {count} участников.'
+            await _answer(query.message, text, reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
         elif key == 'admin:ban' and user == settings.admin_id:
             game = store.game()
             forms.pop(user, None)
@@ -1319,6 +1365,18 @@ def make_router(store, settings, bot_username, lock=None):
         elif key == 'rules':
             forms.pop(user, None)
             await _answer(query.message, game_rules(), parse_mode='Markdown')
+        elif key == 'reg:view':
+            forms.pop(user, None)
+            participant = store.participant(user)
+            if (store.game()['drawn_at'] is not None or participant is None
+                    or participant['blocked_at'] is not None or participant['withdrawn_at'] is not None):
+                await _answer(query.message, 'Анкета доступна участникам до жеребьёвки.')
+                return
+            text = (f"📋 Твоя анкета\n\nНик: @{participant['username']}\n\n"
+                    f"Вишлист: {participant['wishes'] or 'Не указан'}\n\n"
+                    f"Банлист: {participant['exclusions'] or 'Не указан'}")
+            await _answer(query.message, text, reply_markup=keyboard([
+                [('✏️ Изменить пожелания', 'reg:edit')], [('↩️ В меню', 'menu')]]))
         elif key == 'reg:leave':
             forms.pop(user, None)
             participant = store.participant(user)
@@ -1394,6 +1452,22 @@ def make_router(store, settings, bot_username, lock=None):
         user = message.from_user.id
         form = forms.get(user)
         if not form:
+            return
+        if form.get('stage') == 'announcement_input':
+            if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
+                forms.pop(user, None)
+                return
+            text = (message.text or '').strip()
+            if not text or len(text) > 3000:
+                await _answer(message, 'Пришли непустой текст объявления до 3000 символов.',
+                              reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
+                return
+            sent = await _answer(message,
+                f'Предпросмотр объявления:\n\n{text}\n\nАктивных участников сейчас: {store.count()}. Отправить?',
+                reply_markup=keyboard([[('📢 Отправить', 'admin:announce:send')],
+                                       [('↩️ К администрированию', 'admin:menu')]]))
+            forms[user] = {'stage': 'announcement_confirm', 'body': text,
+                           'round_id': form['round_id'], 'message_id': sent.message_id}
             return
         if form.get('stage') == 'admin_player_edit':
             if user != settings.admin_id or form['round_id'] != store.game()['round_id']:

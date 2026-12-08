@@ -57,6 +57,9 @@ class GameStore:
                 draw_at TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(round_id, user_id, draw_at)
             );
+            CREATE TABLE IF NOT EXISTS announcements (
+                id INTEGER PRIMARY KEY, body TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS outbox (
                 id INTEGER PRIMARY KEY,
                 target_id INTEGER NOT NULL,
@@ -65,6 +68,7 @@ class GameStore:
                 ticket_message_id INTEGER,
                 ban_request_id INTEGER,
                 draw_reminder_id INTEGER,
+                announcement_id INTEGER REFERENCES announcements(id),
                 not_before TEXT NOT NULL
             );
         ''')
@@ -74,10 +78,12 @@ class GameStore:
                                            ('tickets', 'reporter_username', 'TEXT'),
                                            ('ticket_messages', 'photo_file_id', 'TEXT'),
                                            ('outbox', 'ban_request_id', 'INTEGER'),
-                                           ('outbox', 'draw_reminder_id', 'INTEGER')):
+                                           ('outbox', 'draw_reminder_id', 'INTEGER'),
+                                           ('outbox', 'announcement_id', 'INTEGER REFERENCES announcements(id)')):
             columns = {row['name'] for row in self.db.execute(f'PRAGMA table_info({table})')}
             if column not in columns:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {column_type}')
+        self.db.execute('CREATE INDEX IF NOT EXISTS outbox_announcement_id ON outbox(announcement_id)')
         self.db.commit()
 
     def close(self):
@@ -174,6 +180,25 @@ class GameStore:
             self.db.execute('UPDATE game SET drawn_at=? WHERE id=1', (now,))
             self.db.commit()
             return 'ok'
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def enqueue_announcement(self, body, round_id, now):
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            if self.game()['round_id'] != round_id:
+                self.db.rollback()
+                return None
+            count = self.count()
+            if count:
+                cursor = self.db.execute('INSERT INTO announcements(body) VALUES (?)', (body,))
+                self.db.execute('''INSERT INTO outbox(target_id,kind,announcement_id,not_before)
+                    SELECT user_id, 'announcement', ?, ? FROM participants
+                    WHERE blocked_at IS NULL AND withdrawn_at IS NULL''',
+                    (cursor.lastrowid, now.astimezone(timezone.utc).isoformat()))
+            self.db.commit()
+            return count
         except BaseException:
             self.db.rollback()
             raise
@@ -431,7 +456,7 @@ class GameStore:
             if self.game()['round_id'] != round_id:
                 self.db.rollback()
                 return False
-            for table in ('outbox', 'draw_reminders', 'ban_requests', 'ticket_messages', 'tickets', 'assignments', 'participants'):
+            for table in ('outbox', 'announcements', 'draw_reminders', 'ban_requests', 'ticket_messages', 'tickets', 'assignments', 'participants'):
                 self.db.execute(f'DELETE FROM {table}')
             retired = draw_at.astimezone(timezone.utc).isoformat() if draw_at is not None else self.game()['retired_draw_at']
             self.db.execute('''UPDATE game SET round_id=round_id+1, drawn_at=NULL,

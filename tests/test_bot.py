@@ -113,6 +113,162 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
 
+    async def test_player_views_own_profile_only_before_draw(self):
+        self.store.save_profile(10, 'user10', 'книга\nнастольная игра', 'сладости')
+        self.store.save_profile(11, 'user11', '', '')
+        await self.send('/menu', user_id=10)
+        self.assertIn('📋 Моя анкета', str(self.session.sent[-1].reply_markup))
+        await self.click('1:reg:view', user_id=10)
+        for expected in ('Ник: @user10', 'Вишлист: книга\nнастольная игра', 'Банлист: сладости'):
+            self.assertIn(expected, self.session.sent[-1].text)
+        self.assertIn('1:reg:edit', str(self.session.sent[-1].reply_markup))
+        await self.click('1:reg:edit', user_id=10)
+        await self.send('новое желание', user_id=10)
+        await self.click('1:reg:skip:exclusions', user_id=10)
+        await self.click('1:reg:view', user_id=10)
+        self.assertIn('Вишлист: новое желание', self.session.sent[-1].text)
+        self.assertIn('Банлист: Не указан', self.session.sent[-1].text)
+        await self.click('1:reg:view', user_id=11)
+        self.assertIn('Ник: @user11', self.session.sent[-1].text)
+        self.assertNotIn('новое желание', self.session.sent[-1].text)
+        self.assertIn('Вишлист: Не указан', self.session.sent[-1].text)
+        await self.send('/menu', user_id=12)
+        self.assertNotIn('📋 Моя анкета', str(self.session.sent[-1].reply_markup))
+        await self.click('1:reg:view', user_id=12)
+        self.assertIn('Анкета доступна', self.session.sent[-1].text)
+        self.assertNotIn('новое желание', self.session.sent[-1].text)
+        self.store.db.execute("UPDATE participants SET blocked_at='blocked' WHERE user_id=11")
+        self.store.db.commit()
+        await self.click('1:reg:view', user_id=11)
+        self.assertIn('Анкета доступна', self.session.sent[-1].text)
+        self.assertTrue(self.store.withdraw(10, 1, datetime.now(timezone.utc)))
+        await self.click('1:reg:view', user_id=10)
+        self.assertIn('Анкета доступна', self.session.sent[-1].text)
+        self.assertTrue(self.store.save_profile(10, 'user10', 'новое', ''))
+        self.store.db.execute("UPDATE game SET drawn_at='2026-01-01T00:00:00+00:00'")
+        self.store.db.commit()
+        await self.send('/menu', user_id=10)
+        self.assertNotIn('📋 Моя анкета', str(self.session.sent[-1].reply_markup))
+        await self.click('1:reg:view', user_id=10)
+        self.assertIn('Анкета доступна', self.session.sent[-1].text)
+
+    async def test_admin_announcements_deliver_to_active_players_and_retry(self):
+        now = datetime.now(timezone.utc)
+        for user in (10, 11, 12, 13, 14):
+            self.store.save_profile(user, f'user{user}', '', '')
+        self.store.db.execute("UPDATE participants SET withdrawn_at='withdrawn' WHERE user_id=13")
+        self.store.db.execute("UPDATE participants SET blocked_at='blocked' WHERE user_id=14")
+        self.store.db.commit()
+        await self.send('/admin', user_id=1)
+        self.assertIn('📢 Объявление участникам', str(self.session.sent[-1].reply_markup))
+        await self.click('1:admin:announce', user_id=1)
+        await self.send('  Встреча <в пятницу> https://example.com  ', user_id=1)
+        self.assertIn('Активных участников сейчас: 3', self.session.sent[-1].text)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        await self.click('1:admin:announce:send', user_id=1)
+        self.assertIn('очередь для 3', self.session.sent[-1].text)
+        self.assertEqual({row['target_id'] for row in self.store.db.execute("SELECT * FROM outbox WHERE kind='announcement'")},
+                         {10, 11, 12})
+        await self.click('1:admin:announce:send', user_id=1)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='announcement'").fetchone()[0], 3)
+        self.store.db.execute("UPDATE participants SET blocked_at='blocked' WHERE user_id=12")
+        self.store.db.commit()
+        self.session.fail_target = 10
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now + timedelta(seconds=1))
+        attempts = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertEqual({m.chat_id for m in attempts}, {10, 11})
+        delivered = next(m for m in attempts if m.chat_id == 11)
+        self.assertEqual(delivered.text, '📢 Объявление\n\nВстреча <в пятницу> https://example.com')
+        self.assertIsNone(delivered.parse_mode)
+        self.assertTrue(delivered.link_preview_options.is_disabled)
+        self.assertEqual(delivered.reply_markup.inline_keyboard[-1][0].callback_data, '1:menu')
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='announcement'").fetchone()[0], 1)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM announcements').fetchone()[0], 1)
+        self.session.fail_target = None
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), now + timedelta(seconds=32))
+        delivered = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        self.assertEqual([m.chat_id for m in delivered], [10])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM announcements').fetchone()[0], 0)
+
+    async def test_announcement_validation_privacy_and_stale_confirmation(self):
+        self.store.save_profile(10, 'user10', '', '')
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (9)')
+        self.store.db.commit()
+        for outsider in (9, 20):
+            await self.click('1:admin:announce', user_id=outsider)
+            await self.send('Не должен отправиться', user_id=outsider)
+            await self.click('1:admin:announce:send', user_id=outsider)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        await self.click('1:admin:announce', user_id=1)
+        await self.send('x' * 3001, user_id=1)
+        self.assertIn('до 3000', self.session.sent[-1].text)
+        await self.send(None, user_id=1, photo=[PhotoSize(file_id='photo', file_unique_id='p', width=1, height=1)])
+        self.assertIn('непустой текст', self.session.sent[-1].text)
+        await self.send('x' * 3000, user_id=1)
+        screen_id = self.session.last_message_id
+        stale = next(b.callback_data for row in self.session.messages[(1, screen_id)].reply_markup.inline_keyboard
+                     for b in row if b.callback_data.startswith('1:admin:announce:send|'))
+        await self.click('1:admin:menu', user_id=1)
+        await self.click('1:admin:announce', user_id=1)
+        await self.send('Новое объявление', user_id=1)
+        await self.click(stale, user_id=1, message_id=screen_id)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        await self.click('1:menu', user_id=1)
+        await self.click('1:admin:announce:send', user_id=1)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        await self.click('1:admin:announce', user_id=1)
+        await self.send('Старый раунд', user_id=1)
+        self.assertTrue(self.store.reset(1, None))
+        await self.click('1:admin:announce:send', user_id=1)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+
+    async def test_announcement_without_active_recipients(self):
+        await self.click('1:admin:announce', user_id=1)
+        await self.send('Привет', user_id=1)
+        await self.click('1:admin:announce:send', user_id=1)
+        self.assertIn('Нет активных участников', self.session.sent[-1].text)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM announcements').fetchone()[0], 0)
+
+    async def test_admin_bans_from_player_card_in_every_phase(self):
+        for phase in ('registration', 'exchange', 'ended'):
+            with self.subTest(phase=phase):
+                round_id = self.store.game()['round_id']
+                prefix = f'{round_id:x}:'
+                for user in (10, 11, 12):
+                    self.store.save_profile(user, f'user{user}', '', '')
+                if phase != 'registration':
+                    self.store.db.execute("UPDATE game SET drawn_at='2026-01-01T00:00:00+00:00'")
+                    self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                              [(10, 11), (11, 12), (12, 10)])
+                    if phase == 'ended':
+                        self.store.db.execute("UPDATE game SET ended_at='2026-01-02T00:00:00+00:00'")
+                    self.store.db.commit()
+                await self.click(prefix + 'admin:player:view:b:0', user_id=1)
+                screen_id = self.session.last_message_id
+                stale_ban = next(b.callback_data for row in self.session.messages[(1, screen_id)].reply_markup.inline_keyboard
+                                 for b in row if b.callback_data.startswith(prefix + 'admin:player:ban|'))
+                await self.click(prefix + 'admin:player:view:c:0', user_id=1)
+                await self.click(stale_ban, user_id=1, message_id=screen_id)
+                await self.click(prefix + 'admin:ban:reason:rules', user_id=1)
+                self.assertIsNone(self.store.participant(12)['blocked_at'])
+                await self.click(prefix + 'admin:player:view:b:0', user_id=1)
+                await self.click(prefix + 'admin:player:ban', user_id=1)
+                self.assertIn('@user11', self.session.sent[-1].text)
+                await self.click(prefix + 'admin:ban:reason:rules', user_id=1)
+                await self.click(prefix + 'admin:ban:confirm:yes', user_id=1)
+                person = self.store.participant(11)
+                self.assertEqual(person['block_reason'], 'rules')
+                self.assertEqual(person['ban_missing'], int(phase != 'registration'))
+                self.assertIsNone(self.store.participant(12)['blocked_at'])
+                if phase == 'exchange':
+                    self.assertIsNotNone(self.store.db.execute(
+                        'SELECT id FROM assignments WHERE santa_id=10 AND recipient_id=12').fetchone())
+                await self.click(prefix + 'admin:player:view:b:0', user_id=1)
+                self.assertNotIn('admin:player:ban', str(self.session.sent[-1].reply_markup))
+                self.assertTrue(self.store.reset(round_id, None))
+
     async def test_admin_player_list_is_private_and_paginated(self):
         for user in range(1, 13):
             self.store.save_profile(user, f'user{user:02}', f'желание{user}', f'стоп{user}')
