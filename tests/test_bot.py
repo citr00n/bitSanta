@@ -9,8 +9,8 @@ from unittest.mock import patch
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetChat, SendMessage, SendPhoto
-from aiogram.types import Update, Message, Chat, User, CallbackQuery, Contact, MessageOriginHiddenUser, PhotoSize
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetChat, GetFile, SendDocument, SendMessage, SendPhoto
+from aiogram.types import Update, Message, Chat, User, CallbackQuery, Contact, Document, File, MessageOriginHiddenUser, PhotoSize
 
 from bitsanta.bot import ANONYMITY_REMINDER, make_router, GIFT_BUDGET, process_cycle
 from bitsanta.__main__ import Settings
@@ -29,6 +29,7 @@ class Session(BaseSession):
         self.last_message_id = None
         self.missing_edits = set()
         self.unchanged_edits = set()
+        self.files = {}
 
     async def close(self):
         pass
@@ -41,6 +42,11 @@ class Session(BaseSession):
             if self.fail_get_chat:
                 raise TelegramNetworkError(method=method, message='offline')
             return Chat(id=method.chat_id, type='private', username=self.usernames.get(method.chat_id))
+        if isinstance(method, GetFile):
+            if method.file_id not in self.files:
+                raise TelegramBadRequest(method=method, message='file not found')
+            return File(file_id=method.file_id, file_unique_id=method.file_id, file_path=method.file_id,
+                        file_size=len(self.files[method.file_id]))
         if isinstance(method, EditMessageText):
             key = (method.chat_id, method.message_id)
             if key in self.missing_edits or key not in self.messages:
@@ -54,7 +60,7 @@ class Session(BaseSession):
             self.latest[method.chat_id] = method.message_id
             self.last_message_id = method.message_id
             return msg
-        if isinstance(method, (SendMessage, SendPhoto)) and method.chat_id == self.fail_target:
+        if isinstance(method, (SendMessage, SendPhoto, SendDocument)) and method.chat_id == self.fail_target:
             raise TelegramNetworkError(method=method, message='offline')
         if isinstance(method, SendMessage):
             msg = Message(message_id=len(self.sent), date=datetime.now(timezone.utc),
@@ -62,6 +68,12 @@ class Session(BaseSession):
                           reply_markup=method.reply_markup)
             self.messages[(method.chat_id, msg.message_id)] = msg
             self.latest[method.chat_id] = msg.message_id
+            self.last_message_id = msg.message_id
+            return msg
+        if isinstance(method, SendDocument):
+            document = Document(file_id='sent', file_unique_id='sent')
+            msg = Message(message_id=len(self.sent), date=datetime.now(timezone.utc),
+                          chat=Chat(id=method.chat_id, type='private'), document=document)
             self.last_message_id = msg.message_id
             return msg
         if isinstance(method, SendPhoto):
@@ -74,9 +86,8 @@ class Session(BaseSession):
             return msg
         raise AssertionError(type(method))
 
-    async def stream_content(self, *args, **kwargs):
-        if False:
-            yield b''
+    async def stream_content(self, url, *args, **kwargs):
+        yield self.files[str(url).rsplit('/', 1)[-1]]
 
 
 class RegistrationTest(unittest.IsolatedAsyncioTestCase):
@@ -112,6 +123,111 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         msg = Message(message_id=target, date=datetime.now(timezone.utc), chat=Chat(id=user_id, type='private'), text='screen')
         query = CallbackQuery(id=str(self.n), from_user=user, chat_instance='x', message=msg, data=data)
         await self.dp.feed_update(self.bot, Update(update_id=self.n, callback_query=query))
+
+    async def test_draw_backup_is_sent_to_admin_and_retried_without_blocking_players(self):
+        now = datetime.now(timezone.utc)
+        for user in (10, 11):
+            self.store.save_profile(user, f'user{user}', 'original', '')
+        await self.send('/admin', user_id=1)
+        await self.click('1:admin:draw', user_id=1)
+        await self.click('1:admin:draw:confirm', user_id=1)
+        self.assertIn('Жеребьёвка проведена', self.session.sent[-1].text)
+        snapshot = self.store.db.execute('SELECT data FROM draw_backups').fetchone()[0]
+        self.assertTrue(self.store.update_player(10, 'wishes', 'updated', 1))
+        self.session.fail_target = 1
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None, admin_id=1), self.bot,
+                            asyncio.Lock(), now + timedelta(seconds=1))
+        attempts = self.session.sent[before:]
+        self.assertEqual(len([m for m in attempts if isinstance(m, SendDocument)]), 1)
+        self.assertEqual({m.chat_id for m in attempts if isinstance(m, SendMessage)}, {10, 11})
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM draw_backups').fetchone()[0], 1)
+        self.session.fail_target = None
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None, admin_id=1), self.bot,
+                            asyncio.Lock(), now + timedelta(seconds=32))
+        docs = [m for m in self.session.sent[before:] if isinstance(m, SendDocument)]
+        self.assertEqual(len(docs), 1)
+        self.assertEqual(docs[0].chat_id, 1)
+        self.assertEqual(docs[0].document.data, snapshot)
+        self.assertEqual(self.store.inspect_backup(snapshot)['participants'], 2)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM draw_backups').fetchone()[0], 0)
+
+    async def test_scheduled_draw_sends_snapshot_to_admin(self):
+        now = datetime.now(timezone.utc)
+        for user in (10, 11):
+            self.store.save_profile(user, f'user{user}', '', '')
+        await process_cycle(self.store, SimpleNamespace(draw_at=now, admin_id=1), self.bot, asyncio.Lock(), now)
+        docs = [m for m in self.session.sent if isinstance(m, SendDocument)]
+        self.assertEqual(len(docs), 1)
+        self.assertEqual(docs[0].chat_id, 1)
+        self.assertEqual(self.store.inspect_backup(docs[0].document.data)['drawn_at'], now.isoformat())
+        await process_cycle(self.store, SimpleNamespace(draw_at=now, admin_id=1), self.bot,
+                            asyncio.Lock(), now + timedelta(seconds=5))
+        self.assertEqual(len([m for m in self.session.sent if isinstance(m, SendDocument)]), 1)
+
+    async def test_admin_export_import_confirmation_and_access_control(self):
+        now = datetime.now(timezone.utc)
+        for user in (10, 11):
+            self.store.save_profile(user, f'user{user}', 'original', '')
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (9)')
+        self.store.db.commit()
+        self.assertEqual(self.store.draw(now), 'ok')
+        await self.send('/admin', user_id=1)
+        self.assertIn('💾 Экспорт игры', str(self.session.sent[-1].reply_markup))
+        await self.click('1:admin:backup:export', user_id=1)
+        exported = next(m.document.data for m in reversed(self.session.sent) if isinstance(m, SendDocument))
+        self.assertTrue(self.store.update_player(10, 'wishes', 'later', 1))
+        self.store.db.execute('INSERT INTO moderators(user_id) VALUES (8)')
+        self.store.db.commit()
+        self.session.files['backup'] = exported
+        doc = Document(file_id='backup', file_unique_id='backup', file_name='backup.json', file_size=len(exported))
+        for outsider in (9, 20):
+            before = len(self.session.sent)
+            await self.click('1:admin:backup:export', user_id=outsider)
+            await self.click('1:admin:backup:import', user_id=outsider)
+            await self.send(None, user_id=outsider, document=doc)
+            await self.click('1:admin:backup:confirm', user_id=outsider)
+            self.assertFalse(any(isinstance(m, (SendMessage, EditMessageText, SendDocument))
+                                 for m in self.session.sent[before:]))
+        await self.click('1:admin:backup:import', user_id=1)
+        self.assertIn('права модераторов', self.session.sent[-1].text)
+        self.session.files['bad'] = b'not-json'
+        await self.send(None, user_id=1,
+                        document=Document(file_id='bad', file_unique_id='bad', file_size=8))
+        self.assertIn('повреждена', self.session.sent[-1].text)
+        await self.send(None, user_id=1, document=doc)
+        self.assertIn('участников 2', self.session.sent[-1].text)
+        self.assertEqual(self.store.participant(10)['wishes'], 'later')
+        screen_id = self.session.last_message_id
+        stale = next(b.callback_data for row in self.session.messages[(1, screen_id)].reply_markup.inline_keyboard
+                     for b in row if b.callback_data.startswith('1:admin:backup:confirm|'))
+        await self.click('1:admin:menu', user_id=1)
+        await self.click(stale, user_id=1, message_id=screen_id)
+        self.assertEqual(self.store.participant(10)['wishes'], 'later')
+        await self.click('1:admin:backup:import', user_id=1)
+        await self.send(None, user_id=1, document=doc)
+        await self.click(stale, user_id=1, message_id=screen_id)
+        self.assertEqual(self.store.participant(10)['wishes'], 'later')
+        await self.click('1:admin:backup:confirm', user_id=1)
+        self.assertIn('Игра восстановлена', self.session.sent[-1].text)
+        self.assertNotEqual(self.store.game()['round_id'], 1)
+        self.assertEqual(self.store.participant(10)['wishes'], 'original')
+        self.assertEqual([r[0] for r in self.store.db.execute('SELECT user_id FROM moderators')], [9])
+        await self.click('1:admin:backup:confirm', user_id=1)
+        self.assertIn('прошлой игре', self.session.sent[-1].text)
+
+    async def test_import_rejects_oversized_download_without_changing_game(self):
+        self.store.save_profile(10, 'user10', '', '')
+        await self.click('1:admin:backup:import', user_id=1)
+        with patch('bitsanta.bot.BACKUP_MAX_BYTES', 8):
+            await self.send(None, user_id=1,
+                            document=Document(file_id='large', file_unique_id='large', file_size=9))
+            self.assertIn('не более', self.session.sent[-1].text)
+            self.session.files['large'] = b'x' * 9
+            await self.send(None, user_id=1, document=Document(file_id='large', file_unique_id='large'))
+            self.assertIn('Не удалось загрузить', self.session.sent[-1].text)
+        self.assertEqual(self.store.participant(10)['username'], 'user10')
 
     async def test_admin_search_players_by_username_and_id(self):
         self.store.save_profile(10, 'Same_Name', 'книга', '')

@@ -1,5 +1,6 @@
 import os
 import asyncio
+import json
 from datetime import datetime, timezone
 import sqlite3
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from bitsanta.__main__ import Settings
-from bitsanta.store import GameStore
+from bitsanta.store import BACKUP_MAX_BYTES, GameStore
 
 
 class SettingsTests(unittest.TestCase):
@@ -25,6 +26,164 @@ class SettingsTests(unittest.TestCase):
 
 
 class StoreTests(unittest.TestCase):
+    def test_backup_roundtrip_restores_complete_state_and_rekeys(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'restored.sqlite3')
+            source = GameStore(':memory:')
+            target = GameStore(path)
+            try:
+                for user in (1, 2, 3):
+                    source.save_profile(user, f'u{user}', 'книга', 'еда')
+                source.db.execute('INSERT INTO moderators VALUES (42)')
+                source.db.commit()
+                self.assertEqual(source.draw(now), 'ok')
+                self.assertTrue(source.create_ticket('request', 80, 80, 'вопрос', 1, now))
+                self.assertTrue(source.reply_ticket(1, 42, 42, 'staff', 'ответ', 1, now))
+                source.enqueue_announcement('новость', 1, now)
+                source.db.execute("INSERT INTO ban_requests(target_id,reason,created_at) VALUES (1,'rules',?)",
+                                  (now.isoformat(),))
+                source.db.execute("INSERT INTO draw_reminders(round_id,user_id,draw_at) VALUES (1,1,?)",
+                                  (now.isoformat(),))
+                source.db.execute("INSERT INTO draw_reminders(round_id,user_id,draw_at) VALUES (7,1,?)",
+                                  (now.isoformat(),))
+                source.db.execute("INSERT INTO outbox(target_id,kind,draw_reminder_id,not_before) "
+                                  "VALUES (1,'draw_reminder',1,?)", (now.isoformat(),))
+                source.db.execute("UPDATE sqlite_sequence SET seq=100 WHERE name='assignments'")
+                source.db.commit()
+                data = source.export_game()
+                self.assertEqual(source.inspect_backup(data),
+                                 {'participants': 3, 'round_id': 1,
+                                  'drawn_at': now.isoformat(), 'ended_at': None})
+                zoned = json.loads(data)
+                zoned['tables']['game'][0]['retired_draw_at'] = '2026-12-20T15:00:00+03:00'
+                source.inspect_backup(json.dumps(zoned).encode())
+                timestamp_columns = {
+                    'game': ('drawn_at', 'ended_at', 'retired_draw_at'),
+                    'participants': ('blocked_at', 'withdrawn_at'),
+                    'assignments': ('received_at',),
+                    'tickets': ('created_at', 'closed_at'),
+                    'ticket_messages': ('created_at',),
+                    'ban_requests': ('created_at', 'resolved_at'),
+                    'draw_reminders': ('draw_at',),
+                    'outbox': ('not_before',),
+                }
+                for table, columns in timestamp_columns.items():
+                    for column in columns:
+                        for bad in ('invalid', '2026-12-20T12:00:00'):
+                            with self.subTest(table=table, column=column, value=bad):
+                                broken = json.loads(data)
+                                broken['tables'][table][0][column] = bad
+                                with self.assertRaises(ValueError):
+                                    source.import_game(json.dumps(broken).encode())
+                                self.assertEqual(source.export_game(), data)
+                for table, column, value in (
+                    ('participants', 'ban_missing', 2),
+                    ('participants', 'block_reason', 'unknown'),
+                    ('assignments', 'ready', 2),
+                    ('assignments', 'revealed', -1),
+                    ('assignments', 'revision', -1),
+                    ('ban_requests', 'resolution', 'unknown'),
+                    ('outbox', 'kind', 'unknown'),
+                    ('draw_reminders', 'delivered', 2),
+                ):
+                    with self.subTest(table=table, column=column):
+                        broken = json.loads(data)
+                        broken['tables'][table][0][column] = value
+                        with self.assertRaises(ValueError):
+                            source.import_game(json.dumps(broken).encode())
+                        self.assertEqual(source.export_game(), data)
+                target.db.execute('INSERT INTO moderators VALUES (99)')
+                target.db.execute("INSERT INTO draw_backups(round_id,data,not_before) VALUES (9,?,?)",
+                                  (b'pending', now.isoformat()))
+                target.db.commit()
+                with patch('bitsanta.store.secrets.randbelow', side_effect=[0, 6, 8]):
+                    target.import_game(data)
+                self.assertEqual(target.game()['round_id'], 9)
+                self.assertEqual(target.db.execute('SELECT user_id FROM moderators').fetchone()[0], 42)
+                self.assertEqual(target.db.execute('SELECT data FROM draw_backups').fetchone()[0], b'pending')
+                restored = json.loads(target.export_game())
+                original = json.loads(data)
+                original['tables']['game'][0]['round_id'] = 9
+                original['tables']['draw_reminders'][0]['round_id'] = 9
+                self.assertEqual(restored, original)
+                target.close()
+                target = GameStore(path)
+                self.assertEqual(target.game()['round_id'], 9)
+                self.assertEqual(json.loads(target.export_game()), original)
+            finally:
+                source.close()
+                target.close()
+
+    def test_invalid_backups_never_change_live_state(self):
+        store = GameStore(':memory:')
+        try:
+            store.save_profile(1, 'alice', '', '')
+            before = store.export_game()
+            archive = json.loads(before)
+            invalid = [b'{', b'{"version":1,"version":1}', b'\xff',
+                       b' ' * (BACKUP_MAX_BYTES + 1)]
+            for mutate in (
+                lambda a: a.update(version=2),
+                lambda a: a['tables']['participants'][0].update(user_id=True),
+                lambda a: a['tables']['participants'][0].update(extra='x'),
+                lambda a: a['tables']['game'][0].update(ended_at='2026-01-01'),
+                lambda a: a['tables']['participants'].append(a['tables']['participants'][0].copy()),
+                lambda a: a['sqlite_sequence'].update(assignments=-1),
+                lambda a: a['tables']['outbox'].append(
+                    dict(id=1, target_id=1, kind='announcement', assignment_id=None,
+                         ticket_message_id=None, ban_request_id=None, draw_reminder_id=None,
+                         announcement_id=999, not_before='2026-12-20T00:00:00+00:00')),
+            ):
+                value = json.loads(before)
+                mutate(value)
+                invalid.append(json.dumps(value).encode())
+            for data in invalid:
+                with self.subTest(data=data[:100]):
+                    with self.assertRaises(ValueError):
+                        store.inspect_backup(data)
+                    with self.assertRaises(ValueError):
+                        store.import_game(data)
+                    self.assertEqual(store.export_game(), before)
+        finally:
+            store.close()
+
+    def test_backup_fits_localized_content_within_size_limit(self):
+        store = GameStore(':memory:')
+        try:
+            store.save_profile(1, 'alice', 'я' * 500, '')
+            with patch('bitsanta.store.BACKUP_MAX_BYTES', 2500):
+                data = store.export_game()
+                self.assertEqual(store.inspect_backup(data)['participants'], 1)
+        finally:
+            store.close()
+
+    def test_draw_backup_atomic_snapshot_and_reset_preservation(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        store = GameStore(':memory:')
+        try:
+            self.assertEqual(store.draw(now), 'too_few')
+            for user in (1, 2, 3):
+                store.save_profile(user, f'u{user}', '', '')
+            with patch('bitsanta.store.BACKUP_MAX_BYTES', 1):
+                with self.assertRaises(ValueError):
+                    store.draw(now)
+            self.assertIsNone(store.game()['drawn_at'])
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM assignments').fetchone()[0], 0)
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM draw_backups').fetchone()[0], 0)
+            self.assertEqual(store.draw(now), 'ok')
+            backup = store.db.execute('SELECT * FROM draw_backups').fetchone()
+            self.assertEqual(backup['round_id'], 1)
+            self.assertEqual(backup['not_before'], now.isoformat())
+            self.assertEqual(backup['data'], store.export_game())
+            self.assertEqual(store.draw(now), 'drawn')
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM draw_backups').fetchone()[0], 1)
+            self.assertTrue(store.reset(1, None))
+            self.assertEqual(store.db.execute('SELECT data FROM draw_backups').fetchone()[0], backup['data'])
+        finally:
+            store.close()
+
     def test_existing_ticket_database_is_migrated_without_data_loss(self):
         now = datetime(2026, 12, 20, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory:
@@ -54,6 +213,7 @@ class StoreTests(unittest.TestCase):
                 self.assertIn('ban_request_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
                 self.assertIn('draw_reminder_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
                 self.assertIn('announcement_id', [row['name'] for row in store.db.execute('PRAGMA table_info(outbox)')])
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM draw_backups').fetchone()[0], 0)
                 self.assertEqual(store.enqueue_announcement('Новость', 1, now), 1)
                 self.assertIsNone(store.participant(9)['withdrawn_at'])
                 self.assertIsNone(store.participant(9)['ban_missing'])

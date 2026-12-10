@@ -1,8 +1,144 @@
 """SQLite-backed game state."""
 from datetime import datetime, timedelta, timezone
+import json
 import random
 import secrets
 import sqlite3
+
+BACKUP_MAX_BYTES = 20 * 1024 * 1024
+BACKUP_VERSION = 1
+BACKUP_TABLES = (
+    'game', 'participants', 'moderators', 'assignments', 'tickets',
+    'ticket_messages', 'ban_requests', 'draw_reminders', 'announcements', 'outbox',
+)
+SEQUENCE_TABLES = ('assignments', 'ban_requests', 'draw_reminders')
+BACKUP_TIMESTAMPS = {
+    'game': ('drawn_at', 'ended_at', 'retired_draw_at'),
+    'participants': ('blocked_at', 'withdrawn_at'),
+    'assignments': ('received_at',),
+    'tickets': ('created_at', 'closed_at'),
+    'ticket_messages': ('created_at',),
+    'ban_requests': ('created_at', 'resolved_at'),
+    'draw_reminders': ('draw_at',),
+    'outbox': ('not_before',),
+}
+BACKUP_FLAGS = {
+    'participants': ('ban_missing',),
+    'assignments': ('ready', 'revealed'),
+    'draw_reminders': ('delivered',),
+}
+BACKUP_CHOICES = {
+    'participants': {'block_reason': (None, 'unavailable', 'rules')},
+    'ban_requests': {'resolution': (None, 'approved', 'rejected')},
+    'outbox': {'kind': ('draw', 'ready', 'unready', 'reveal', 'player_blocked',
+                        'recipient_left', 'santa_left', 'ticket_staff', 'ticket_staff_photo',
+                        'ban_request', 'draw_reminder', 'announcement')},
+}
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate JSON key')
+        result[key] = value
+    return result
+
+
+def _invalid_constant(value):
+    raise ValueError('Invalid JSON constant')
+
+
+def _replace_backup_tables(db, archive):
+    for table in reversed(BACKUP_TABLES):
+        db.execute(f'DELETE FROM {table}')
+    for table in BACKUP_TABLES:
+        for row in archive['tables'][table]:
+            columns = tuple(row)
+            names = ', '.join(f'"{name}"' for name in columns)
+            placeholders = ', '.join('?' for _ in columns)
+            db.execute(f'INSERT INTO {table} ({names}) VALUES ({placeholders})',
+                       tuple(row[name] for name in columns))
+    db.execute("DELETE FROM sqlite_sequence WHERE name IN ('assignments', 'ban_requests', 'draw_reminders')")
+    db.executemany('INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)',
+                   archive['sqlite_sequence'].items())
+
+
+def _validate_backup(data):
+    if not isinstance(data, bytes) or len(data) > BACKUP_MAX_BYTES:
+        raise ValueError('Invalid backup size or type')
+    try:
+        archive = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_object,
+                             parse_constant=_invalid_constant)
+        if (type(archive) is not dict or set(archive) != {'version', 'tables', 'sqlite_sequence'}
+                or type(archive['version']) is not int or archive['version'] != BACKUP_VERSION
+                or type(archive['tables']) is not dict or set(archive['tables']) != set(BACKUP_TABLES)
+                or type(archive['sqlite_sequence']) is not dict
+                or not set(archive['sqlite_sequence']).issubset(SEQUENCE_TABLES)):
+            raise ValueError('Invalid backup structure')
+        for value in archive['sqlite_sequence'].values():
+            if type(value) is not int or not 0 <= value <= 2**63 - 1:
+                raise ValueError('Invalid sequence')
+        isolated = GameStore(':memory:')
+        try:
+            for table in BACKUP_TABLES:
+                columns = list(isolated.db.execute(f'PRAGMA table_info({table})'))
+                rows = archive['tables'][table]
+                if type(rows) is not list:
+                    raise ValueError('Invalid table')
+                for row in rows:
+                    if type(row) is not dict or set(row) != {column['name'] for column in columns}:
+                        raise ValueError('Invalid columns')
+                    for column in columns:
+                        value = row[column['name']]
+                        if value is None:
+                            if column['notnull'] or column['pk']:
+                                raise ValueError('Missing required value')
+                        elif column['type'] == 'INTEGER':
+                            if type(value) is not int or not -(2**63) <= value < 2**63:
+                                raise ValueError('Invalid integer')
+                        elif column['type'] == 'TEXT':
+                            if type(value) is not str:
+                                raise ValueError('Invalid text')
+                        else:
+                            raise ValueError('Unsupported column type')
+                    for name in BACKUP_TIMESTAMPS.get(table, ()):
+                        value = row[name]
+                        if value is not None and datetime.fromisoformat(value).utcoffset() is None:
+                            raise ValueError('Timestamp must include a timezone')
+                    for name in BACKUP_FLAGS.get(table, ()):
+                        if row[name] not in (None, 0, 1):
+                            raise ValueError('Invalid status flag')
+                    for name, choices in BACKUP_CHOICES.get(table, {}).items():
+                        if row[name] not in choices:
+                            raise ValueError('Invalid status value')
+                    if table == 'assignments' and row['revision'] < 0:
+                        raise ValueError('Invalid revision')
+            _replace_backup_tables(isolated.db, archive)
+            game = isolated.game()
+            if (game is None or game['round_id'] <= 0
+                    or (game['ended_at'] is not None and game['drawn_at'] is None)
+                    or any(game[key] == '' for key in ('drawn_at', 'ended_at'))
+                    or (game['drawn_at'] is None and isolated.db.execute(
+                        'SELECT 1 FROM assignments LIMIT 1').fetchone())):
+                raise ValueError('Invalid game phase')
+            for table in SEQUENCE_TABLES:
+                maximum = isolated.db.execute(f'SELECT MAX(id) FROM {table}').fetchone()[0]
+                if maximum is not None and archive['sqlite_sequence'].get(table, -1) < maximum:
+                    raise ValueError('Invalid sequence high-water mark')
+            summary = {'participants': isolated.count(), 'round_id': game['round_id'],
+                       'drawn_at': game['drawn_at'], 'ended_at': game['ended_at']}
+            return archive, summary
+        finally:
+            isolated.close()
+    except (UnicodeError, ValueError, TypeError, OverflowError, RecursionError, sqlite3.Error) as exc:
+        raise ValueError('Invalid game backup') from exc
+
+
+def inspect_backup(data):
+    return _validate_backup(data)[1]
+
+
 
 
 class GameStore:
@@ -71,6 +207,10 @@ class GameStore:
                 announcement_id INTEGER REFERENCES announcements(id),
                 not_before TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS draw_backups (
+                id INTEGER PRIMARY KEY, round_id INTEGER NOT NULL,
+                data BLOB NOT NULL, not_before TEXT NOT NULL
+            );
         ''')
         for table, column, column_type in (('participants', 'withdrawn_at', 'TEXT'),
                                            ('participants', 'ban_missing', 'INTEGER'),
@@ -88,6 +228,49 @@ class GameStore:
 
     def close(self):
         self.db.close()
+
+    def export_game(self):
+        owns_transaction = not self.db.in_transaction
+        if owns_transaction:
+            self.db.execute('BEGIN')
+        try:
+            tables = {table: [dict(row) for row in self.db.execute(f'SELECT * FROM {table} ORDER BY rowid')]
+                      for table in BACKUP_TABLES}
+            sequences = {row['name']: row['seq'] for row in self.db.execute(
+                "SELECT name, seq FROM sqlite_sequence WHERE name IN "
+                "('assignments', 'ban_requests', 'draw_reminders') ORDER BY name")}
+            data = json.dumps({'version': BACKUP_VERSION, 'tables': tables,
+                               'sqlite_sequence': sequences}, ensure_ascii=False,
+                              separators=(',', ':')).encode('utf-8')
+            if len(data) > BACKUP_MAX_BYTES:
+                raise ValueError('Game backup exceeds size limit')
+            return data
+        finally:
+            if owns_transaction:
+                self.db.rollback()
+
+    inspect_backup = staticmethod(inspect_backup)
+
+    def import_game(self, data):
+        archive, _ = _validate_backup(data)
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            current_round = self.game()['round_id']
+            imported_round = archive['tables']['game'][0]['round_id']
+            used_rounds = {current_round, imported_round}
+            used_rounds.update(row['round_id'] for row in archive['tables']['draw_reminders'])
+            while True:
+                new_round = secrets.randbelow(2**63 - 2) + 1
+                if new_round not in used_rounds:
+                    break
+            _replace_backup_tables(self.db, archive)
+            self.db.execute('UPDATE game SET round_id=? WHERE id=1', (new_round,))
+            self.db.execute('UPDATE draw_reminders SET round_id=? WHERE round_id=?',
+                            (new_round, imported_round))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
 
     def game(self):
         return self.db.execute('SELECT * FROM game WHERE id=1').fetchone()
@@ -178,6 +361,9 @@ class GameStore:
                 self.db.execute('INSERT INTO outbox(target_id, kind, assignment_id, not_before) VALUES (?, ?, ?, ?)',
                                 (santa, 'draw', cursor.lastrowid, now))
             self.db.execute('UPDATE game SET drawn_at=? WHERE id=1', (now,))
+            backup = self.export_game()
+            self.db.execute('INSERT INTO draw_backups(round_id, data, not_before) VALUES (?, ?, ?)',
+                            (game['round_id'], backup, now))
             self.db.commit()
             return 'ok'
         except BaseException:

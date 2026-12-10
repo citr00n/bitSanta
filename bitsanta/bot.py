@@ -3,6 +3,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 import hmac
+import io
 import math
 import re
 import secrets
@@ -12,7 +13,9 @@ from aiogram import F, Router
 from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNetworkError,
                                 TelegramRetryAfter, TelegramServerError)
 from aiogram.filters import Command, CommandStart
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+
+from .store import BACKUP_MAX_BYTES
 
 GIFT_BUDGET = ('Минимальный бюджет подарка — 500 ₽. Верхнего лимита нет, но не стоит дарить '
                'слишком дорогой подарок или рассчитывать получить подарок намного дороже минимальной суммы. '
@@ -70,6 +73,13 @@ GAME_GUIDE = (
     'если подарок уже подтверждён или пересвязать нельзя, нового назначения может не быть. '
     'Исключённому остаётся доступна поддержка. Правила могут дополняться; актуальная версия — в боте.'
 )
+
+
+class BackupBuffer(io.BytesIO):
+    def write(self, data):
+        if self.tell() + len(data) > BACKUP_MAX_BYTES:
+            raise ValueError('Backup exceeds the download limit')
+        return super().write(data)
 
 
 def _with_menu(store, markup):
@@ -216,8 +226,33 @@ async def process_cycle(store, settings, bot, lock, now):
         retired = game['retired_draw_at']
         if (draw_at is not None and now >= draw_at.astimezone(timezone.utc)
                 and (retired is None or datetime.fromisoformat(retired) != draw_at)):
-            store.draw(now)
+            try:
+                store.draw(now)
+            except ValueError:
+                logging.error('Automatic draw failed: game backup exceeds the export limit')
         store.schedule_draw_reminders(now, draw_at)
+    if getattr(settings, 'admin_id', None):
+        async with lock:
+            backup = store.db.execute('SELECT * FROM draw_backups WHERE not_before<=? ORDER BY id LIMIT 1',
+                                      (now.isoformat(),)).fetchone()
+            if backup is not None:
+                try:
+                    document = BufferedInputFile(backup['data'], filename=f"bitsanta-draw-{backup['round_id']}.json")
+                    await bot.send_document(settings.admin_id, document,
+                        caption='💾 Копия игры на момент жеребьёвки. Храни файл в безопасности: в нём личные данные и назначения.')
+                except TelegramRetryAfter as exc:
+                    retry = now + timedelta(seconds=max(1, exc.retry_after))
+                    store.db.execute('UPDATE draw_backups SET not_before=? WHERE id=?', (retry.isoformat(), backup['id']))
+                except (TelegramNetworkError, TelegramServerError):
+                    retry = now + timedelta(seconds=30)
+                    store.db.execute('UPDATE draw_backups SET not_before=? WHERE id=?', (retry.isoformat(), backup['id']))
+                except TelegramAPIError as exc:
+                    logging.warning('Backup delivery failed: %s', type(exc).__name__)
+                    retry = now + timedelta(hours=1)
+                    store.db.execute('UPDATE draw_backups SET not_before=? WHERE id=?', (retry.isoformat(), backup['id']))
+                else:
+                    store.db.execute('DELETE FROM draw_backups WHERE id=?', (backup['id'],))
+                store.db.commit()
     while True:
         async with lock:
             row = store.db.execute('''SELECT o.* FROM outbox o
@@ -317,7 +352,7 @@ def make_router(store, settings, bot_username, lock=None):
 
     def guarded(key):
         return (key in ('reg:accept', 'gift:confirm', 'admin:player:clear', 'admin:player:back',
-                        'admin:player:ban', 'admin:announce:send')
+                        'admin:player:ban', 'admin:announce:send', 'admin:backup:confirm')
                 or key.startswith(('reg:skip:', 'admin:ban:confirm:', 'admin:ban:reason:', 'admin:player:edit:'))
                 or key in ('reg:leave:confirm', 'mod:ban:confirm', 'admin:reset:confirm',
                            'admin:finish:confirm', 'admin:mods:confirm', 'admin:draw:confirm'))
@@ -550,6 +585,7 @@ def make_router(store, settings, bot_username, lock=None):
                 [('🧹 Сбросить игру', 'admin:reset')]]
         rows.append([('👤 Участники', 'admin:players:0')])
         rows.append([('📢 Объявление участникам', 'admin:announce')])
+        rows.append([('💾 Экспорт игры', 'admin:backup:export'), ('📥 Импорт игры', 'admin:backup:import')])
         rows.append([('👥 Модераторы', 'admin:mods:0')])
         rows.append([ticket_queue_button(settings.admin_id)])
         rows.append([('🚫 Исключить участника', 'admin:ban')])
@@ -1090,9 +1126,46 @@ def make_router(store, settings, bot_username, lock=None):
         elif key == 'admin:menu' and user == settings.admin_id:
             forms.pop(user, None)
             await admin_menu(query.message)
+        elif key == 'admin:backup:export' and user == settings.admin_id:
+            forms.pop(user, None)
+            try:
+                async with lock:
+                    data = store.export_game()
+                    round_id = store.game()['round_id']
+                await query.message.bot.send_document(user, BufferedInputFile(data, filename=f'bitsanta-round-{round_id}.json'),
+                    caption='💾 Копия игры. Храни файл в безопасности: в нём личные данные и назначения.')
+            except ValueError:
+                await _answer(query.message, 'Копия слишком большая для экспорта через Telegram.')
+            except TelegramAPIError:
+                await _answer(query.message, 'Не удалось отправить копию. Попробуй ещё раз.')
+            else:
+                await _answer(query.message, 'Копия игры отправлена файлом.',
+                              reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
+        elif key == 'admin:backup:import' and user == settings.admin_id:
+            forms[user] = {'stage': 'backup_input', 'round_id': store.game()['round_id']}
+            await _answer(query.message,
+                'Пришли файл копии bitSanta в формате JSON (до 20 МиБ). Восстановление заменит текущую игру, '
+                'анкеты, тикеты, права модераторов и очередь сообщений. Старые кнопки и ссылки перестанут работать; '
+                'уведомления из копии могут быть доставлены повторно.',
+                reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
+        elif key == 'admin:backup:confirm' and user == settings.admin_id:
+            form = forms.get(user, {})
+            if form.get('stage') != 'backup_confirm' or form.get('message_id') != query.message.message_id:
+                return
+            async with lock:
+                try:
+                    store.import_game(form['data'])
+                except ValueError:
+                    forms.pop(user, None)
+                    await _answer(query.message, 'Копия повреждена или несовместима; текущая игра не изменена.')
+                    return
+                forms.clear()
+                screens.clear()
+            await _answer(query.message, 'Игра восстановлена. Старые кнопки и ссылки недействительны; открой /menu.',
+                          reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
         elif key == 'admin:reset' and user == settings.admin_id:
             forms.pop(user, None)
-            sent = await _answer(query.message, 'Удалить все анкеты, назначения, статусы, исключения, тикеты с перепиской и итоги? Права модераторов сохранятся. Старая ссылка и кнопки перестанут работать. Отменить нельзя.',
+            sent = await _answer(query.message, 'Удалить все анкеты, назначения, статусы, исключения, тикеты с перепиской и итоги? Права модераторов сохранятся. Неотправленные копии жеребьёвки останутся в очереди для администратора. Старая ссылка и кнопки перестанут работать. Отменить нельзя.',
                 reply_markup=keyboard([[('🧹 Да, сбросить всё', 'admin:reset:confirm')], [('↩️ В меню', 'menu')]]))
             forms[user] = {'stage': 'reset_confirm', 'message_id': sent.message_id, 'round_id': store.game()['round_id']}
         elif key == 'admin:reset:confirm' and user == settings.admin_id:
@@ -1292,10 +1365,14 @@ def make_router(store, settings, bot_username, lock=None):
                 if round_hex != f"{store.game()['round_id']:x}":
                     await _answer(query.message, 'Эта кнопка относится к прошлой игре. Открой /start.')
                     return
-                result = store.draw(datetime.now(timezone.utc))
+                try:
+                    result = store.draw(datetime.now(timezone.utc))
+                except ValueError:
+                    result = 'backup_failed'
             await _answer(query.message, {'ok': 'Жеребьёвка проведена.', 'too_few': 'Для одного круга нужны минимум 2 участника',
                                         'drawn': 'Жеребьёвка уже состоялась',
-                                        'ended': 'Игра завершена. Для новой игры сначала сбрось текущую.'}[result])
+                                        'ended': 'Игра завершена. Для новой игры сначала сбрось текущую.',
+                                        'backup_failed': 'Жеребьёвка не проведена: копия игры слишком большая для экспорта.'}[result])
         elif key == 'recipient':
             forms.pop(user, None)
             row = store.db.execute('SELECT id FROM assignments WHERE santa_id=?', (user,)).fetchone()
@@ -1470,6 +1547,39 @@ def make_router(store, settings, bot_username, lock=None):
         user = message.from_user.id
         form = forms.get(user)
         if not form:
+            return
+        if form.get('stage') == 'backup_input':
+            if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
+                forms.pop(user, None)
+                return
+            document = message.document
+            if document is None or (document.file_size is not None and document.file_size > BACKUP_MAX_BYTES):
+                await _answer(message, 'Пришли файл копии JSON размером не более 20 МиБ.',
+                              reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
+                return
+            buffer = BackupBuffer()
+            try:
+                await message.bot.download(document, destination=buffer)
+            except (TelegramAPIError, asyncio.TimeoutError, OSError, ValueError):
+                await _answer(message, 'Не удалось загрузить файл. Проверь размер и попробуй снова.',
+                              reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
+                return
+            data = buffer.getvalue()
+            try:
+                info = store.inspect_backup(data)
+            except ValueError:
+                await _answer(message, 'Копия повреждена или несовместима. Пришли корректный файл.',
+                              reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
+                return
+            phase = 'завершена' if info['ended_at'] else 'обмен подарками' if info['drawn_at'] else 'регистрация'
+            sent = await _answer(message,
+                f"В копии: раунд {info['round_id']}, участников {info['participants']}, фаза: {phase}.\n\n"
+                'Заменить текущую игру, тикеты, права модераторов и очередь данными из копии? '
+                'Старые кнопки и ссылки перестанут работать, уведомления могут повториться.',
+                reply_markup=keyboard([[('📥 Да, восстановить', 'admin:backup:confirm')],
+                                       [('↩️ К администрированию', 'admin:menu')]]))
+            forms[user] = {'stage': 'backup_confirm', 'data': data,
+                           'round_id': form['round_id'], 'message_id': sent.message_id}
             return
         if form.get('stage') == 'admin_player_search':
             if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
