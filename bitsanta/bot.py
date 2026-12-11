@@ -38,6 +38,8 @@ GAME_RULES = (
     'Если из-за непредвиденных обстоятельств ты не можешь подарить подарок, напиши в поддержку. '
     'Если организатор исключит участника, бот по возможности соединит его Санту с его получателем; '
     'пересвязка возможна не всегда.\n\n'
+    'Во время обмена можно изменить пожелания и стоп-лист. Организатор может добавить участника '
+    'или вручную изменить отдельные назначения; бот сообщит об изменениях, не называя Санту.\n\n'
     'Правила могут дополняться; актуальная версия всегда доступна в боте.'
 )
 
@@ -57,6 +59,9 @@ GAME_GUIDE = (
     'Учитывай пожелания и стоп-лист. Когда подарок готов, отметь это в карточке получателя. '
     'После отметки можешь по желанию раскрыть свой ник; отменить раскрытие нельзя. '
     'Напиши получателю или своему Санте через бот и договоритесь о передаче; можно отправить фото. Не пиши напрямую. '
+    'Во время обмена можно обновить пожелания и стоп-лист; твой Санта получит обновлённую анкету. '
+    'Организатор может добавить опоздавшего участника или изменить отдельные назначения. '
+    'Бот сообщит затронутым участникам об изменении, не раскрывая личность Санты.\n\n'
     'После встречи получатель нажимает «✅ Подарок получен».\n\n'
     '*4. Завершение*\n'
     'Организатор завершает игру вручную. После этого подтвердить получение или написать игровому '
@@ -257,7 +262,8 @@ async def process_cycle(store, settings, bot, lock, now):
         async with lock:
             row = store.db.execute('''SELECT o.* FROM outbox o
                 WHERE o.not_before <= ? AND o.kind IN ('draw','ready','unready','reveal',
-                    'player_blocked','recipient_left','santa_left','ticket_staff','ticket_staff_photo','ban_request','draw_reminder','announcement')
+                    'player_blocked','recipient_left','santa_left','ticket_staff','ticket_staff_photo','ban_request','draw_reminder','announcement',
+                    'recipient_changed','santa_changed','late_joined','profile_updated')
                 AND NOT EXISTS (SELECT 1 FROM outbox prev
                     WHERE prev.target_id=o.target_id AND prev.id<o.id)
                 ORDER BY o.id LIMIT 1''', (now.isoformat(),)).fetchone()
@@ -268,6 +274,35 @@ async def process_cycle(store, settings, bot, lock, now):
                 card = recipient_card(store, row['assignment_id'], row['target_id'], controls=False)
             elif row['kind'] in ('ready', 'unready', 'reveal'):
                 card = incoming_card(store, row['assignment_id'], row['target_id'], event=row['kind'])
+            elif row['kind'] in ('recipient_changed', 'santa_changed', 'late_joined', 'profile_updated'):
+                game = store.game()
+                person = store.participant(row['target_id'])
+                card = None
+                if (game['drawn_at'] and not game['ended_at'] and person
+                        and person['blocked_at'] is None and person['withdrawn_at'] is None):
+                    edge = row['assignment_id']
+                    kind = row['kind']
+                    if edge is None:
+                        column = 'recipient_id' if kind == 'santa_changed' else 'santa_id'
+                        current = store.db.execute(f'SELECT 1 FROM assignments WHERE {column}=?',
+                                                   (row['target_id'],)).fetchone()
+                        if current is None and kind in ('recipient_changed', 'santa_changed', 'late_joined'):
+                            card = ({'santa_changed': 'Твой Тайный Санта изменился. Сейчас Санта не назначен.',
+                                     'recipient_changed': 'Твой получатель изменился. Сейчас получатель не назначен.',
+                                     'late_joined': 'Тебя добавили в игру. Сейчас получатель не назначен.'}[kind], None)
+                    elif kind == 'santa_changed':
+                        if chat_target(store, edge, 'santa', row['target_id']):
+                            prefix = f"{game['round_id']:x}:"
+                            buttons = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                                text='💬 Написать моему Санте', callback_data=f'{prefix}chat:santa:{edge:x}')]])
+                            card = ('Твой Тайный Санта изменился.', buttons)
+                    elif chat_target(store, edge, 'recipient', row['target_id']):
+                        current_card = recipient_card(store, edge, row['target_id'])
+                        if current_card:
+                            title = {'recipient_changed': 'Твой получатель изменился.',
+                                     'late_joined': 'Тебя добавили в игру.',
+                                     'profile_updated': 'Анкета твоего получателя обновлена.'}[kind]
+                            card = (title + '\n\n' + current_card[0], current_card[1])
             elif row['kind'] in ('ticket_staff', 'ticket_staff_photo'):
                 msg = store.db.execute('''SELECT m.body, m.photo_file_id, t.subject_token FROM ticket_messages m
                     JOIN tickets t ON t.id=m.ticket_id WHERE m.id=? AND t.subject_id=?''',
@@ -352,8 +387,10 @@ def make_router(store, settings, bot_username, lock=None):
 
     def guarded(key):
         return (key in ('reg:accept', 'gift:confirm', 'admin:player:clear', 'admin:player:back',
-                        'admin:player:ban', 'admin:announce:send', 'admin:backup:confirm')
-                or key.startswith(('reg:skip:', 'admin:ban:confirm:', 'admin:ban:reason:', 'admin:player:edit:'))
+                        'admin:player:ban', 'admin:announce:send', 'admin:backup:confirm',
+                        'admin:late:confirm', 'admin:assignment:confirm')
+                or key.startswith(('reg:skip:', 'admin:ban:confirm:', 'admin:ban:reason:', 'admin:player:edit:',
+                                   'admin:assignment:start:'))
                 or key in ('reg:leave:confirm', 'mod:ban:confirm', 'admin:reset:confirm',
                            'admin:finish:confirm', 'admin:mods:confirm', 'admin:draw:confirm'))
 
@@ -438,10 +475,11 @@ def make_router(store, settings, bot_username, lock=None):
         rows = []
         if participant is None or (participant['withdrawn_at'] is not None and participant['blocked_at'] is None):
             rows.append([('🎄 Участвовать', 'reg:join')])
-        elif participant['blocked_at'] is None and game['drawn_at'] is None:
+        elif participant['blocked_at'] is None and participant['withdrawn_at'] is None and not game['ended_at']:
             rows.append([('📋 Моя анкета', 'reg:view')])
             rows.append([('✏️ Изменить пожелания', 'reg:edit')])
-            rows.append([('🚪 Выйти из игры', 'reg:leave')])
+            if game['drawn_at'] is None:
+                rows.append([('🚪 Выйти из игры', 'reg:leave')])
         rows.extend([[('📘 Как играть', 'guide')],
                      [('📜 Правила', 'rules')],
                      [('🆘 Поддержка', 'support')],
@@ -583,6 +621,8 @@ def make_router(store, settings, bot_username, lock=None):
         rows = [[('🎲 Запустить жеребьёвку', 'admin:draw')],
                 [('🏁 Завершить игру / Итоги', 'admin:finish')],
                 [('🧹 Сбросить игру', 'admin:reset')]]
+        if game['drawn_at'] and not game['ended_at']:
+            rows.append([('➕ Добавить участника', 'admin:late')])
         rows.append([('👤 Участники', 'admin:players:0')])
         rows.append([('📢 Объявление участникам', 'admin:announce')])
         rows.append([('💾 Экспорт игры', 'admin:backup:export'), ('📥 Импорт игры', 'admin:backup:import')])
@@ -647,12 +687,59 @@ def make_router(store, settings, bot_username, lock=None):
         rows = [[('✏️ Изменить ник', 'admin:player:edit:username')],
                 [('✏️ Изменить вишлист', 'admin:player:edit:wishes')],
                 [('✏️ Изменить банлист', 'admin:player:edit:exclusions')]]
+        game = store.game()
+        if game['drawn_at'] and not game['ended_at'] and person['blocked_at'] is None and person['withdrawn_at'] is None:
+            rows.extend([[('🎯 Изменить получателя', 'admin:assignment:start:recipient')],
+                         [('🎅 Изменить Санту', 'admin:assignment:start:santa')]])
         if person['blocked_at'] is None:
             rows.append([('🚫 Исключить участника', 'admin:player:ban')])
         rows.append([('↩️ К участникам', f'admin:players:{page:x}')])
         sent = await _answer(message, text, reply_markup=keyboard(rows))
         forms[user] = {'stage': 'admin_player_view', 'target_id': target_id, 'page': page,
                        'round_id': store.game()['round_id'], 'message_id': sent.message_id}
+    def active_exchange():
+        game = store.game()
+        return bool(game['drawn_at'] and not game['ended_at'])
+
+    def active_player(user_id):
+        person = store.participant(user_id)
+        return person if person and person['blocked_at'] is None and person['withdrawn_at'] is None else None
+
+    def lookup_player(value):
+        if value.isascii() and value.isdecimal() and len(value) <= 19 and 1 <= int(value) < 2**63:
+            return store.db.execute('SELECT * FROM participants WHERE user_id=?', (int(value),)).fetchall()
+        if value.startswith('@') and re.fullmatch(r'[A-Za-z0-9_]{1,32}', value[1:]):
+            return store.db.execute('SELECT * FROM participants WHERE username=? COLLATE NOCASE', (value[1:],)).fetchall()
+        return []
+
+    def edge_for(column, user_id):
+        return store.db.execute(f'SELECT * FROM assignments WHERE {column}=?', (user_id,)).fetchone()
+
+    def edge_version(edge):
+        return (edge['id'], edge['revision']) if edge else None
+
+    def player_label(user_id):
+        person = store.participant(user_id)
+        return f"@{person['username']} (ID {user_id})" if person and person['username'] else f'ID {user_id}'
+
+    def edge_label(edge):
+        if edge is None:
+            return 'нет назначения'
+        status = ('получен' if edge['received_at'] else
+                  ('готов' if edge['ready'] else 'не готов') + (', раскрыт' if edge['revealed'] else ', не раскрыт'))
+        return f"{player_label(edge['santa_id'])} → {player_label(edge['recipient_id'])} ({status})"
+
+    warning = ('Подарки уже могли быть куплены. У изменённых назначений отметки готовности и раскрытия '
+               'сбросятся. Ранее отправленные сообщения и раскрытие личности отменить нельзя.')
+
+    def profile_form_allowed(user, form):
+        game = store.game()
+        if form.get('round_id') != game['round_id'] or game['ended_at']:
+            return False
+        if form.get('editing'):
+            return active_player(user) is not None
+        return game['drawn_at'] is None
+
 
     async def admin_player_edit_screen(message, form, error=None):
         field = form['field']
@@ -883,7 +970,7 @@ def make_router(store, settings, bot_username, lock=None):
 
     async def advance(message, user, value):
         form = forms[user]
-        if store.game()['drawn_at'] is not None:
+        if not profile_form_allowed(user, form):
             forms.pop(user, None)
             await _answer(message, 'Регистрация и редактирование закрыты.')
             return
@@ -896,7 +983,9 @@ def make_router(store, settings, bot_username, lock=None):
         if not username:
             await field(message, form, error='Установи @username в Telegram и вернись к этому шагу.')
             return
-        if store.save_profile(user, username, form['wishes'], value):
+        async with lock:
+            saved = profile_form_allowed(user, form) and store.save_profile(user, username, form['wishes'], value)
+        if saved:
             forms.pop(user, None)
             await _answer(message, 'Анкета сохранена.')
         else:
@@ -1126,6 +1215,39 @@ def make_router(store, settings, bot_username, lock=None):
         elif key == 'admin:menu' and user == settings.admin_id:
             forms.pop(user, None)
             await admin_menu(query.message)
+        elif key == 'admin:late' and user == settings.admin_id:
+            forms.pop(user, None)
+            if not active_exchange():
+                await _answer(query.message, 'Добавление доступно только во время обмена.')
+                return
+            forms[user] = {'stage': 'late_id', 'round_id': store.game()['round_id']}
+            await _answer(query.message, 'Попроси участника сначала открыть бота, ознакомиться с правилами, '
+                          'согласиться участвовать и прислать свой числовой ID из /id. '
+                          'У участника должен быть установлен @username. Пришли его ID.',
+                          reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
+        elif key in ('admin:late:confirm', 'admin:assignment:confirm') and user == settings.admin_id:
+            form = forms.get(user, {})
+            stage = 'late_confirm' if key == 'admin:late:confirm' else 'assignment_confirm'
+            if form.get('stage') != stage or form.get('message_id') != query.message.message_id:
+                return
+            forms.pop(user, None)
+            async with lock:
+                now = datetime.now(timezone.utc)
+                if stage == 'late_confirm':
+                    result = store.add_late_player(form['new_id'], form['username'], form['edge_id'],
+                                                   form['revision'], form['round_id'], now)
+                else:
+                    result = store.reassign_pair(form['santa_id'], form['recipient_id'],
+                                                 form['santa_edge'], form['recipient_edge'],
+                                                 form['round_id'], now)
+            answers = {'ok': 'Изменения сохранены. Уведомления поставлены в очередь.',
+                       'stale': 'Назначения изменились. Начни заново и проверь новый предпросмотр.',
+                       'closed': 'Игра завершена или обмен ещё не начался.',
+                       'exists': 'Этот участник уже есть в игре или недоступен для добавления.',
+                       'invalid': 'Изменение недоступно: проверь участников и подтверждённые подарки.'}
+            await _answer(query.message, answers[result],
+                          reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
+
         elif key == 'admin:backup:export' and user == settings.admin_id:
             forms.pop(user, None)
             try:
@@ -1232,6 +1354,20 @@ def make_router(store, settings, bot_username, lock=None):
                 return
             forms.pop(user, None)
             await admin_player_screen(query.message, user, target_id, page)
+        elif key.startswith('admin:assignment:start:') and user == settings.admin_id:
+            form = forms.get(user, {})
+            role = key.removeprefix('admin:assignment:start:')
+            if (form.get('stage') != 'admin_player_view' or form.get('message_id') != query.message.message_id
+                    or role not in ('recipient', 'santa')):
+                return
+            if not active_exchange() or not active_player(form['target_id']):
+                forms.pop(user, None)
+                await _answer(query.message, 'Изменение доступно только для активного участника во время обмена.')
+                return
+            form.update(stage='assignment_lookup', role=role)
+            await _answer(query.message, 'Пришли точный @username или числовой ID нового '
+                          + ('получателя.' if role == 'recipient' else 'Санты.'),
+                          reply_markup=keyboard([[('↩️ К администрированию', 'admin:menu')]]))
         elif key == 'admin:player:ban' and user == settings.admin_id:
             form = forms.get(user, {})
             if form.get('stage') != 'admin_player_view' or form.get('message_id') != query.message.message_id:
@@ -1262,7 +1398,8 @@ def make_router(store, settings, bot_username, lock=None):
                     or form.get('field') not in ('wishes', 'exclusions')):
                 return
             forms.pop(user, None)
-            changed = store.update_player(form['target_id'], form['field'], '', form['round_id'])
+            async with lock:
+                changed = store.update_player(form['target_id'], form['field'], '', form['round_id'], datetime.now(timezone.utc))
             if changed:
                 await admin_player_screen(query.message, user, form['target_id'], form['page'], 'Анкета обновлена.')
             else:
@@ -1463,9 +1600,9 @@ def make_router(store, settings, bot_username, lock=None):
         elif key == 'reg:view':
             forms.pop(user, None)
             participant = store.participant(user)
-            if (store.game()['drawn_at'] is not None or participant is None
+            if (store.game()['ended_at'] is not None or participant is None
                     or participant['blocked_at'] is not None or participant['withdrawn_at'] is not None):
-                await _answer(query.message, 'Анкета доступна участникам до жеребьёвки.')
+                await _answer(query.message, 'Анкета доступна активным участникам до завершения игры.')
                 return
             text = (f"📋 Твоя анкета\n\nНик: @{participant['username']}\n\n"
                     f"Вишлист: {participant['wishes'] or 'Не указан'}\n\n"
@@ -1493,19 +1630,16 @@ def make_router(store, settings, bot_username, lock=None):
                 await menu(query.message, user, notice='Ты вышел из игры. До жеребьёвки можно зарегистрироваться снова.')
             else:
                 await _answer(query.message, 'Выйти из игры можно только до жеребьёвки, пока ты участвуешь.')
-        elif (key == 'reg:accept' or key.startswith('reg:skip:')) and store.game()['drawn_at'] is not None:
-            forms.pop(user, None)
-            await _answer(query.message, 'Регистрация и редактирование закрыты.')
         elif key in ('reg:join', 'reg:edit'):
             participant = store.participant(user)
-            if store.game()['drawn_at'] is not None:
+            if store.game()['ended_at'] or (key == 'reg:join' and store.game()['drawn_at']):
                 forms.pop(user, None)
                 await _answer(query.message, 'Регистрация и редактирование закрыты.')
             elif participant and participant['blocked_at'] is not None:
                 forms.pop(user, None)
                 await _answer(query.message, 'Ты больше не участвуешь в игре.')
             elif key == 'reg:edit' and participant and participant['withdrawn_at'] is None:
-                forms[user] = {'stage': 'wishes'}
+                forms[user] = {'stage': 'wishes', 'editing': True, 'round_id': store.game()['round_id']}
                 await field(query.message, forms[user])
             elif key == 'reg:join' and (participant is None or participant['withdrawn_at'] is not None):
                 forms[user] = {'stage': 'reg_token', 'round_id': store.game()['round_id']}
@@ -1518,7 +1652,7 @@ def make_router(store, settings, bot_username, lock=None):
                 forms.pop(user, None)
                 await _answer(query.message, 'Регистрация и редактирование закрыты.')
             else:
-                forms[user] = {'stage': 'wishes'}
+                forms[user] = {'stage': 'wishes', 'editing': False, 'round_id': store.game()['round_id']}
                 await field(query.message, forms[user])
         elif (key.startswith('reg:skip:') and forms.get(user, {}).get('stage') == key.removeprefix('reg:skip:')
               and forms[user].get('message_id') == query.message.message_id):
@@ -1527,7 +1661,7 @@ def make_router(store, settings, bot_username, lock=None):
 
     async def advance_callback(query, user):
         form = forms[user]
-        if store.game()['drawn_at'] is not None:
+        if not profile_form_allowed(user, form):
             forms.pop(user, None)
             await _answer(query.message, 'Регистрация и редактирование закрыты.')
             return
@@ -1538,7 +1672,8 @@ def make_router(store, settings, bot_username, lock=None):
         elif not query.from_user.username:
             await field(query.message, form, error='Установи @username в Telegram и вернись к этому шагу.')
         else:
-            saved = store.save_profile(user, query.from_user.username, form['wishes'], '')
+            async with lock:
+                saved = profile_form_allowed(user, form) and store.save_profile(user, query.from_user.username, form['wishes'], '')
             forms.pop(user, None)
             await _answer(query.message, 'Анкета сохранена.' if saved else 'Регистрация и редактирование закрыты.')
 
@@ -1580,6 +1715,95 @@ def make_router(store, settings, bot_username, lock=None):
                                        [('↩️ К администрированию', 'admin:menu')]]))
             forms[user] = {'stage': 'backup_confirm', 'data': data,
                            'round_id': form['round_id'], 'message_id': sent.message_id}
+            return
+        if form.get('stage') in ('late_id', 'late_santa', 'assignment_lookup'):
+            if (user != settings.admin_id or form['round_id'] != store.game()['round_id']
+                    or not active_exchange()):
+                forms.pop(user, None)
+                await _answer(message, 'Игра изменилась или обмен завершён. Начни заново.')
+                return
+            value = (message.text or '').strip()
+            if form['stage'] == 'late_id':
+                if not (value.isascii() and value.isdecimal() and len(value) <= 16 and 1 <= int(value) < 2**52):
+                    await _answer(message, 'Пришли числовой Telegram ID из /id.')
+                    return
+                new_id = int(value)
+                existing = store.participant(new_id)
+                if existing and (existing['blocked_at'] is not None or existing['withdrawn_at'] is None):
+                    await _answer(message, 'Этот участник уже есть в игре или недоступен для добавления.')
+                    return
+                try:
+                    chat = await message.bot.get_chat(new_id)
+                except TelegramAPIError:
+                    await _answer(message, 'Не удалось получить личный чат. Участник должен сначала открыть бота и прислать /id.')
+                    return
+                if chat.type != 'private' or not chat.username:
+                    await _answer(message, 'Нужен личный чат с установленным @username. Попроси участника открыть бота и настроить ник.')
+                    return
+                if form['round_id'] != store.game()['round_id'] or not active_exchange():
+                    forms.pop(user, None)
+                    await _answer(message, 'Игра изменилась или обмен завершён. Начни заново.')
+                    return
+                form.update(stage='late_santa', new_id=new_id, username=chat.username)
+                await _answer(message, f'Новый участник: @{chat.username} (ID {new_id}). Пришли точный @username '
+                              'или ID текущего Санты, чьё неподтверждённое назначение нужно разделить.')
+                return
+            matches = lookup_player(value)
+            if len(matches) != 1:
+                await _answer(message, 'Участник не найден или ник неоднозначен. Пришли точный @username или числовой ID.')
+                return
+            other = matches[0]
+            if not active_player(other['user_id']):
+                await _answer(message, 'Участник исключён или вышел из игры.')
+                return
+            if form['stage'] == 'late_santa':
+                edge = edge_for('santa_id', other['user_id'])
+                if not edge or edge['received_at'] or not active_player(edge['recipient_id']):
+                    await _answer(message, 'У этого Санты нет доступного неподтверждённого назначения.')
+                    return
+                new_label = f"@{form['username']} (ID {form['new_id']})"
+                text = (f"Сейчас: {edge_label(edge)}\n\n"
+                        f"Будет: {player_label(edge['santa_id'])} → {new_label}\n"
+                        f"Будет: {new_label} → {player_label(edge['recipient_id'])}\n\n"
+                        'Убедись, что новый участник согласен с правилами и участием.\n\n' + warning)
+                sent = await _answer(message, text, reply_markup=keyboard([
+                    [('✅ Добавить', 'admin:late:confirm')], [('↩️ К администрированию', 'admin:menu')]]))
+                form.update(stage='late_confirm', edge_id=edge['id'], revision=edge['revision'],
+                            message_id=sent.message_id)
+                return
+            target = form['target_id']
+            if not active_player(target) or target == other['user_id']:
+                await _answer(message, 'Нельзя назначить участника самому себе или использовать неактивного участника.')
+                return
+            santa = target if form['role'] == 'recipient' else other['user_id']
+            recipient = other['user_id'] if form['role'] == 'recipient' else target
+            outgoing = edge_for('santa_id', santa)
+            incoming = edge_for('recipient_id', recipient)
+            if outgoing and outgoing['recipient_id'] == recipient:
+                await _answer(message, 'Это назначение уже существует.')
+                return
+            if any(edge and (edge['received_at'] or not active_player(edge['santa_id'])
+                             or not active_player(edge['recipient_id'])) for edge in (outgoing, incoming)):
+                await _answer(message, 'Нельзя изменить подтверждённый подарок или связь с неактивным участником.')
+                return
+            text = (f'Сейчас:\n{edge_label(outgoing)}\n{edge_label(incoming)}\n\n'
+                    f'Будет:\n{player_label(santa)} → {player_label(recipient)}\n')
+            if outgoing and incoming:
+                old_santa, old_recipient = incoming['santa_id'], outgoing['recipient_id']
+                if old_santa == old_recipient:
+                    text += (f'{player_label(old_santa)} останется без получателя и без Санты '
+                             '(назначение себе невозможно).\n')
+                else:
+                    text += f'{player_label(old_santa)} → {player_label(old_recipient)}\n'
+            elif outgoing:
+                text += f"{player_label(outgoing['recipient_id'])} останется без Санты.\n"
+            elif incoming:
+                text += f"{player_label(incoming['santa_id'])} останется без получателя.\n"
+            sent = await _answer(message, text + '\n' + warning, reply_markup=keyboard([
+                [('✅ Изменить назначения', 'admin:assignment:confirm')], [('↩️ К администрированию', 'admin:menu')]]))
+            form.update(stage='assignment_confirm', santa_id=santa, recipient_id=recipient,
+                        santa_edge=edge_version(outgoing), recipient_edge=edge_version(incoming),
+                        message_id=sent.message_id)
             return
         if form.get('stage') == 'admin_player_search':
             if user != settings.admin_id or form['round_id'] != store.game()['round_id']:
@@ -1641,7 +1865,9 @@ def make_router(store, settings, bot_username, lock=None):
                 await admin_player_edit_screen(message, form, error=error)
                 return
             forms.pop(user, None)
-            if store.update_player(form['target_id'], form['field'], value, form['round_id']):
+            async with lock:
+                changed = store.update_player(form['target_id'], form['field'], value, form['round_id'], datetime.now(timezone.utc))
+            if changed:
                 await admin_player_screen(message, user, form['target_id'], form['page'], 'Анкета обновлена.')
             else:
                 await _answer(message, 'Участник не найден или игра изменилась.')
