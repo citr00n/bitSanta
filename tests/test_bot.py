@@ -344,67 +344,207 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.click('1:reg:view', user_id=10)
         self.assertIn('Анкета доступна', self.session.sent[-1].text)
 
-    async def test_two_late_players_are_added_before_notices_are_delivered(self):
+    async def test_redraw_preview_is_bounded_and_marked_players_are_visible(self):
+        now = datetime.now(timezone.utc)
+        for uid in (10, 11):
+            self.store.save_profile(uid, f'user{uid}', '', '')
+        self.store.draw(now)
+        for uid in range(100, 140):
+            self.assertEqual(self.store.add_unassigned_player(uid, 'a' * 24 + str(uid), 1, now), 'ok')
+        await self.click('1:admin:redraw', user_id=1)
+        self.assertIn('Отмечены (40)', self.session.sent[-1].text)
+        self.assertIn('ещё 15', self.session.sent[-1].text)
+        self.assertLess(len(self.session.sent[-1].text.encode('utf-16-le')) // 2, 4096)
+        await self.click('1:admin:players:0', user_id=1)
+        buttons = [button.text for row in self.session.sent[-1].reply_markup.inline_keyboard for button in row]
+        self.assertTrue(any(label.startswith('🎲 @') for label in buttons))
+
+    async def test_late_players_redraw_without_changing_existing_pairs(self):
         now = datetime.now(timezone.utc)
         for user in (10, 11, 12):
             self.store.save_profile(user, f'user{user}', '', '')
         self.store.draw(now)
-        original_recipient = self.store.db.execute(
-            'SELECT recipient_id FROM assignments WHERE santa_id=10').fetchone()[0]
+        original = [tuple(row) for row in self.store.db.execute(
+            'SELECT id,santa_id,recipient_id FROM assignments ORDER BY id')]
         self.store.db.execute('DELETE FROM outbox')
         self.store.db.commit()
         self.session.usernames.update({20: 'late20', 21: 'late21'})
-        for new_id, santa_id in ((20, 10), (21, 20)):
+        for new_id in (20, 21):
             await self.click('1:admin:late', user_id=1)
+            self.assertIn('согласиться', self.session.sent[-1].text)
             await self.send(str(new_id), user_id=1)
-            await self.send(str(santa_id), user_id=1)
+            self.assertIn('без Санты и получателя', self.session.sent[-1].text)
             await self.click('1:admin:late:confirm', user_id=1)
             self.assertIn('сохранены', self.session.sent[-1].text)
-        assignments = {r['santa_id']: r['recipient_id'] for r in self.store.db.execute('SELECT * FROM assignments')}
-        self.assertEqual((assignments[10], assignments[20], assignments[21]), (20, 21, original_recipient))
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], (20, 21))
+        self.assertEqual(self.store.db.execute(
+            'SELECT COUNT(*) FROM assignments WHERE santa_id IN (20,21) OR recipient_id IN (20,21)').fetchone()[0], 0)
         before = len(self.session.sent)
         await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
                             asyncio.Lock(), datetime.now(timezone.utc))
         notices = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
-        first = next(m for m in notices if m.chat_id == 20)
-        self.assertIn('Тебя добавили в игру', first.text)
-        self.assertIn('@late21', first.text)
-        self.assertNotIn('@user10', first.text)
-        second = next(m for m in notices if m.chat_id == 21)
-        self.assertIn('Тебя добавили в игру', second.text)
-        self.assertNotIn('@late20', second.text)
+        for uid in (20, 21):
+            self.assertTrue(any(m.chat_id == uid and 'Тебя добавили' in m.text for m in notices))
+        await self.click('1:admin:redraw', user_id=1)
+        self.assertIn('неотмеченных', self.session.sent[-1].text)
+        await self.click('1:admin:redraw:confirm', user_id=1)
+        self.assertIn('завершена', self.session.sent[-1].text)
+        self.assertEqual(original, [tuple(row) for row in self.store.db.execute(
+            'SELECT id,santa_id,recipient_id FROM assignments WHERE santa_id IN (10,11,12) ORDER BY id')])
+        self.assertEqual({tuple(row) for row in self.store.db.execute(
+            'SELECT santa_id,recipient_id FROM assignments WHERE santa_id IN (20,21)')}, {(20, 21), (21, 20)})
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc))
+        notices = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
+        for uid, other in ((20, 21), (21, 20)):
+            self.assertTrue(any(m.chat_id == uid and f'@late{other}' in m.text for m in notices))
+            incoming = [m for m in notices if m.chat_id == uid and 'Твой Тайный Санта изменился' in m.text]
+            self.assertTrue(incoming)
+            self.assertNotIn(f'@late{other}', incoming[0].text)
 
-    async def test_late_add_preview_confirmation_and_anonymous_delivery(self):
+    async def test_marked_redraw_fills_single_unmarked_hole_and_keeps_santa_anonymous(self):
         now = datetime.now(timezone.utc)
-        for user in (10, 11, 12):
-            self.store.save_profile(user, f'user{user}', '', '')
+        for uid in (10, 11, 12):
+            self.store.save_profile(uid, f'user{uid}', '', '')
         self.store.draw(now)
-        edge = self.store.db.execute('SELECT * FROM assignments WHERE santa_id=10').fetchone()
+        self.store.db.execute('DELETE FROM outbox')
+        self.store.db.execute('DELETE FROM assignments')
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id) VALUES (?,?)',
+                                  [(10, 11), (11, 12), (12, 10)])
+        self.store.db.commit()
+        for uid in (10, 11):
+            await self.click(f'1:admin:player:view:{uid:x}:0', user_id=1)
+            await self.click('1:admin:player:reset', user_id=1)
+            self.assertIn('Подтверждённые', self.session.sent[-1].text)
+            await self.click('1:admin:player:reset:confirm', user_id=1)
+            self.assertIn('отмечен', self.session.sent[-1].text)
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc))
+        notices = [m for m in self.session.sent[before:] if isinstance(m, SendMessage) and m.chat_id in (10, 11)]
+        for m in notices:
+            self.assertNotIn('@user10', m.text)
+            self.assertNotIn('@user11', m.text)
+            self.assertNotIn('@user12', m.text)
+        await self.click('1:admin:redraw', user_id=1)
+        self.assertIn('неотмеченного участника отсутствуют обе роли', self.session.sent[-1].text)
+        await self.click('1:admin:redraw:confirm', user_id=1)
+        self.assertIn('завершена', self.session.sent[-1].text)
+        rows = self.store.db.execute('SELECT santa_id,recipient_id FROM assignments').fetchall()
+        self.assertEqual({r['santa_id'] for r in rows}, {10, 11, 12})
+        self.assertEqual({r['recipient_id'] for r in rows}, {10, 11, 12})
+        self.assertTrue(all(r['santa_id'] != r['recipient_id'] for r in rows))
+        before = len(self.session.sent)
+        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot,
+                            asyncio.Lock(), datetime.now(timezone.utc))
+        notices = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)
+                   and 'Твой Тайный Санта изменился' in m.text]
+        for notice in notices:
+            santa = next(r['santa_id'] for r in rows if r['recipient_id'] == notice.chat_id)
+            self.assertNotIn(f'@user{santa}', notice.text)
+        self.assertEqual({m.chat_id for m in notices}, {10, 11, 12})
+
+    async def test_reset_redraw_guards_confirmed_gifts_and_stale_previews(self):
+        now = datetime.now(timezone.utc)
+        for uid in (10, 11, 12):
+            self.store.save_profile(uid, f'user{uid}', '', '')
+        self.store.draw(now)
+        await self.click('1:admin:redraw', user_id=1)
+        self.assertIn('минимум двух', self.session.sent[-1].text)
+        await self.click('1:admin:player:view:a:0', user_id=1)
+        await self.click('1:admin:player:reset', user_id=1)
+        screen = self.session.last_message_id
+        callback = next(b.callback_data for row in self.session.messages[(1, screen)].reply_markup.inline_keyboard
+                        for b in row if b.callback_data.startswith('1:admin:player:reset:confirm|'))
+        self.store.db.execute('UPDATE assignments SET revision=revision+1 WHERE santa_id=10')
+        self.store.db.commit()
+        await self.click(callback, user_id=1, message_id=screen)
+        self.assertIn('изменились', self.session.sent[-1].text)
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], ())
+        self.store.db.execute("UPDATE assignments SET received_at='2026-01-01' WHERE santa_id=10")
+        self.store.db.commit()
+        await self.click('1:admin:player:view:a:0', user_id=1)
+        await self.click('1:admin:player:reset', user_id=1)
+        await self.click('1:admin:player:reset:confirm', user_id=1)
+        self.assertIn('подтверждённый', self.session.sent[-1].text)
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], ())
+        await self.click('1:admin:redraw', user_id=10)
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], ())
+
+    async def test_redraw_completes_multiple_unmarked_holes(self):
+        now = datetime.now(timezone.utc)
+        for uid in (10, 11, 12, 13):
+            self.store.save_profile(uid, f'user{uid}', '', '')
+        self.store.draw(now)
+        self.store.db.execute('DELETE FROM outbox')
+        self.store.db.execute('DELETE FROM assignments')
+        self.store.db.commit()
+        self.session.usernames.update({20: 'late20', 21: 'late21'})
+        for uid in (20, 21):
+            await self.click('1:admin:late', user_id=1)
+            await self.send(str(uid), user_id=1)
+            await self.click('1:admin:late:confirm', user_id=1)
+        await self.click('1:admin:redraw', user_id=1)
+        self.assertIn('неотмеченных', self.session.sent[-1].text)
+        await self.click('1:admin:redraw:confirm', user_id=1)
+        self.assertIn('завершена', self.session.sent[-1].text)
+        rows = self.store.db.execute('SELECT santa_id,recipient_id FROM assignments').fetchall()
+        self.assertEqual({r['santa_id'] for r in rows}, {10, 11, 12, 13, 20, 21})
+        self.assertEqual({r['recipient_id'] for r in rows}, {10, 11, 12, 13, 20, 21})
+        self.assertTrue(all(r['santa_id'] != r['recipient_id'] for r in rows))
+
+    async def test_redraw_impossible_and_stale_snapshot_do_not_change_assignments(self):
+        now = datetime.now(timezone.utc)
+        for uid in (10, 11, 12):
+            self.store.save_profile(uid, f'user{uid}', '', '')
+        self.store.draw(now)
+        self.store.db.execute('DELETE FROM outbox')
+        self.store.db.execute('DELETE FROM assignments')
+        self.store.db.executemany('INSERT INTO assignments(santa_id,recipient_id,received_at) VALUES (?,?,?)',
+                                  [(10, 11, '2026-01-01'), (11, 12, None), (12, 10, None)])
+        self.store.db.execute("UPDATE participants SET blocked_at='2026-01-01' WHERE user_id=11")
+        self.store.db.execute('DELETE FROM assignments WHERE santa_id=11')
+        self.store.db.commit()
+        self.session.usernames.update({20: 'late20', 21: 'late21'})
+        for uid in (20, 21):
+            await self.click('1:admin:late', user_id=1)
+            await self.send(str(uid), user_id=1)
+            await self.click('1:admin:late:confirm', user_id=1)
+        original = [tuple(row) for row in self.store.db.execute('SELECT * FROM assignments ORDER BY id')]
+        await self.click('1:admin:redraw', user_id=1)
+        await self.click('1:admin:redraw:confirm', user_id=1)
+        self.assertIn('Невозможно', self.session.sent[-1].text)
+        self.assertEqual(original, [tuple(row) for row in self.store.db.execute('SELECT * FROM assignments ORDER BY id')])
+        await self.click('1:admin:redraw', user_id=1)
+        screen = self.session.last_message_id
+        callback = next(b.callback_data for row in self.session.messages[(1, screen)].reply_markup.inline_keyboard
+                        for b in row if b.callback_data.startswith('1:admin:redraw:confirm|'))
+        self.store.unmark_redraw(20, 1)
+        await self.click(callback, user_id=1, message_id=screen)
+        self.assertIn('изменились', self.session.sent[-1].text)
+        self.assertEqual(original, [tuple(row) for row in self.store.db.execute('SELECT * FROM assignments ORDER BY id')])
+
+    async def test_manual_assignment_unmarks_and_unmark_suppresses_stale_notice(self):
+        now = datetime.now(timezone.utc)
+        for uid in (10, 11, 12):
+            self.store.save_profile(uid, f'user{uid}', '', '')
+        self.store.draw(now)
         self.store.db.execute('DELETE FROM outbox')
         self.store.db.commit()
-        self.session.usernames[20] = 'newcomer'
-        await self.send('/admin', user_id=1)
-        self.assertIn('➕ Добавить участника', str(self.session.sent[-1].reply_markup))
-        await self.click('1:admin:late', user_id=1)
-        self.assertIn('согласиться', self.session.sent[-1].text)
-        await self.send('20', user_id=1)
-        await self.send('10', user_id=1)
-        preview = self.session.sent[-1].text
-        for word in ('@user10', '@newcomer', 'куплены', 'готовности', 'раскрытия', 'сообщения'):
-            self.assertIn(word, preview)
-        await self.click('1:admin:late:confirm', user_id=1)
-        self.assertIn('сохранены', self.session.sent[-1].text)
-        self.assertEqual(self.store.db.execute('SELECT recipient_id FROM assignments WHERE santa_id=10').fetchone()[0], 20)
-        self.assertEqual(self.store.db.execute('SELECT recipient_id FROM assignments WHERE santa_id=20').fetchone()[0], edge['recipient_id'])
-        before = len(self.session.sent)
-        await process_cycle(self.store, SimpleNamespace(draw_at=None), self.bot, asyncio.Lock(), datetime.now(timezone.utc))
-        notices = [m for m in self.session.sent[before:] if isinstance(m, SendMessage)]
-        recipient_notice = next(m for m in notices if m.chat_id == edge['recipient_id'])
-        self.assertNotIn('@newcomer', recipient_notice.text)
-        self.assertNotIn('@user10', recipient_notice.text)
-        self.assertIn('Тайный Санта', recipient_notice.text)
-        self.assertTrue(any(m.chat_id == 20 and '@user' in m.text for m in notices))
-        self.assertTrue(any(m.chat_id == 10 and '@newcomer' in m.text for m in notices))
+        self.session.usernames.update({20: 'late20', 21: 'late21'})
+        for uid in (20, 21):
+            await self.click('1:admin:late', user_id=1)
+            await self.send(str(uid), user_id=1)
+            await self.click('1:admin:late:confirm', user_id=1)
+        await self.click('1:admin:player:view:14:0', user_id=1)
+        await self.click('1:admin:assignment:start:recipient', user_id=1)
+        self.assertIn('снимаются', self.session.sent[-1].text)
+        await self.send('21', user_id=1)
+        await self.click('1:admin:assignment:confirm', user_id=1)
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], ())
+        self.assertEqual(self.store.db.execute(
+            'SELECT recipient_id FROM assignments WHERE santa_id=20').fetchone()[0], 21)
 
     async def test_recipient_reassignment_notifies_all_four_roles_anonymously(self):
         now = datetime.now(timezone.utc)
@@ -1512,6 +1652,8 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('13 декабря', guide.text)
         self.assertIn('После отметки можешь по желанию раскрыть свой ник', guide.text)
         self.assertIn('бот по возможности соединит его Санту с его получателем', guide.text)
+        self.assertIn('сначала у него нет Санты и получателя', guide.text)
+        self.assertIn('не раскрывая личность Санты', guide.text)
         self.assertIn('bitSanta', menu.text)
         self.assertNotIn('⏳ До жеребьёвки', menu.text)
         callbacks = [button.callback_data for row in menu.reply_markup.inline_keyboard for button in row]
@@ -2578,6 +2720,7 @@ class RegistrationTest(unittest.IsolatedAsyncioTestCase):
         await self.send(' abcdefghijklmnop ')
         self.assertIn('чрезвычайная ситуация', self.session.sent[-1].text)
         self.assertIn('*📜 Правила игры*', self.session.sent[-1].text)
+        self.assertIn('сначала остаётся без Санты и получателя', self.session.sent[-1].text)
         self.assertNotIn('13 декабря', self.session.sent[-1].text)
         self.assertEqual(self.session.sent[-1].parse_mode, 'Markdown')
         await self.click('1:reg:accept')

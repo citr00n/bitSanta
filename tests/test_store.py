@@ -484,65 +484,130 @@ class ExchangeChangesTests(unittest.TestCase):
         return [(r['target_id'], r['kind'], r['assignment_id'])
                 for r in self.store.db.execute('SELECT * FROM outbox ORDER BY id')]
 
-    def test_late_join_replaces_only_selected_edge_and_cancels_stale_events(self):
-        old = self.edge(1)
-        self.store.db.execute("UPDATE assignments SET ready=1,revealed=1,revision=3 WHERE id=?", (old['id'],))
-        for kind in ('draw', 'ready', 'unready', 'reveal', 'profile_updated'):
-            self.store.db.execute('INSERT INTO outbox(target_id,kind,assignment_id,not_before) VALUES (?,?,?,?)',
-                                  (1, kind, old['id'], self.now.isoformat()))
-        for target, kind in ((1, 'recipient_changed'), (2, 'santa_changed')):
-            self.store.db.execute('INSERT INTO outbox(target_id,kind,not_before) VALUES (?,?,?)',
-                                  (target, kind, self.now.isoformat()))
-        self.store.db.execute("INSERT INTO outbox(target_id,kind,not_before) VALUES (1,'announcement',?)",
-                              (self.now.isoformat(),))
+    def test_late_join_is_unassigned_and_preserves_edges(self):
         self.store.db.execute('UPDATE participants SET withdrawn_at=? WHERE user_id=5', (self.now.isoformat(),))
         self.store.db.commit()
-        self.assertEqual(self.store.add_late_player(5, 'new5', old['id'], 3, 1, self.now), 'ok')
-        first, second = self.edge(1), self.edge(5)
-        self.assertEqual((first['recipient_id'], second['recipient_id']), (5, 2))
-        self.assertNotEqual(first['id'], old['id'])
-        self.assertEqual((first['ready'], first['revealed'], first['revision']), (0, 0, 0))
-        self.assertEqual((self.store.participant(5)['wishes'], self.store.participant(5)['exclusions']), ('', ''))
+        before = [tuple(row) for row in self.store.db.execute('SELECT * FROM assignments ORDER BY id')]
+        self.assertEqual(self.store.add_unassigned_player(5, 'new5', 1, self.now), 'ok')
+        self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT * FROM assignments ORDER BY id')], before)
         self.assertIsNone(self.store.participant(5)['withdrawn_at'])
-        self.assertEqual(self.events(), [(1, 'announcement', None),
-                          (1, 'recipient_changed', first['id']), (2, 'santa_changed', second['id']),
-                          (5, 'late_joined', second['id'])])
-        self.assertEqual(self.edge(2)['recipient_id'], 3)
-
-    def test_consecutive_late_additions_keep_and_rebind_first_welcome(self):
-        first = self.edge(1)
-        self.assertEqual(self.store.add_late_player(7, 'user7', first['id'], 0, 1, self.now), 'ok')
-        welcome = self.store.db.execute(
-            "SELECT * FROM outbox WHERE target_id=7 AND kind='late_joined'").fetchone()
-        old_outgoing = self.edge(7)
-        self.assertEqual(self.store.add_late_player(8, 'user8', old_outgoing['id'], 0, 1, self.now), 'ok')
-        rebound = self.store.db.execute(
-            "SELECT * FROM outbox WHERE target_id=7 AND kind='late_joined'").fetchone()
-        self.assertEqual((rebound['id'], rebound['not_before']), (welcome['id'], welcome['not_before']))
-        self.assertEqual(rebound['assignment_id'], self.edge(7)['id'])
-        self.assertEqual(self.edge(7)['recipient_id'], 8)
-        self.assertFalse(any(target == 7 and kind == 'recipient_changed' for target, kind, _ in self.events()))
-        # A later reassignment can leave the first late joiner without a recipient.
-        self.assertEqual(self.store.reassign_pair(1, 8, self.key(1), self.key(7), 1, self.now), 'ok')
-        rebound = self.store.db.execute(
-            "SELECT * FROM outbox WHERE target_id=7 AND kind='late_joined'").fetchone()
-        self.assertEqual(rebound['id'], welcome['id'])
-        self.assertIsNone(rebound['assignment_id'])
-        self.assertFalse(any(target == 7 and kind == 'recipient_changed' for target, kind, _ in self.events()))
-
-    def test_late_join_validation_and_rollback(self):
-        edge = self.edge(1)
-        self.assertEqual(self.store.add_late_player(7, 'u', edge['id'], 1, 1, self.now), 'stale')
-        self.assertIsNone(self.store.participant(7))
-        self.assertEqual(self.store.add_late_player(7, 'u', edge['id'], 0, 2, self.now), 'stale')
-        self.assertEqual(self.store.add_late_player(2, 'u', edge['id'], 0, 1, self.now), 'exists')
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], (5,))
+        self.assertEqual(self.events(), [(5, 'late_joined', None)])
+        self.assertEqual(self.store.add_unassigned_player(7, 'u', 2, self.now), 'stale')
+        self.assertEqual(self.store.add_unassigned_player(2, 'u', 1, self.now), 'exists')
         self.store.db.execute('UPDATE participants SET blocked_at=? WHERE user_id=6', (self.now.isoformat(),))
-        self.store.db.execute('UPDATE assignments SET received_at=? WHERE id=?', (self.now.isoformat(), edge['id']))
         self.store.db.commit()
-        self.assertEqual(self.store.add_late_player(6, 'u', edge['id'], 0, 1, self.now), 'invalid')
-        self.assertEqual(self.store.add_late_player(7, 'u', edge['id'], 0, 1, self.now), 'invalid')
-        self.assertIsNone(self.store.participant(7))
-        self.assertEqual(self.edge(1)['id'], edge['id'])
+        self.assertEqual(self.store.add_unassigned_player(6, 'u', 1, self.now), 'invalid')
+
+    def test_two_marked_redraw_and_backup(self):
+        self.store.db.execute('UPDATE participants SET withdrawn_at=? WHERE user_id IN (5,6)', (self.now.isoformat(),))
+        self.store.db.commit()
+        for user in (7, 8):
+            self.assertEqual(self.store.add_unassigned_player(user, f'u{user}', 1, self.now), 'ok')
+        before = [tuple(row) for row in self.store.db.execute('SELECT * FROM assignments ORDER BY id')]
+        snapshot = self.store.redraw_snapshot()
+        self.assertEqual(snapshot['candidates'], (7, 8))
+        self.assertEqual(self.store.redraw_marked(snapshot, 1, self.now), 'ok')
+        self.assertEqual([tuple(row) for row in self.store.db.execute(
+            'SELECT * FROM assignments WHERE santa_id<=4 ORDER BY id')], before)
+        self.assertEqual((self.edge(7)['recipient_id'], self.edge(8)['recipient_id']), (8, 7))
+        self.assertEqual(self.store.redraw_snapshot(), {'candidates': (), 'missing_outgoing': (), 'missing_incoming': ()})
+        self.assertFalse(any(kind == 'redraw_marked' for _, kind, _ in self.events()))
+        backup = self.store.db.execute('SELECT data FROM draw_backups').fetchone()[0]
+        self.assertEqual(backup, self.store.export_game())
+        self.store.inspect_backup(backup)
+
+    def test_reset_two_completes_unmarked_holes(self):
+        self.store.db.execute('UPDATE participants SET withdrawn_at=? WHERE user_id IN (5,6)', (self.now.isoformat(),))
+        self.store.db.commit()
+        first = self.key(1)
+        fourth = self.key(4)
+        self.assertEqual(self.store.reset_player_assignments(1, first, fourth, 1, self.now), 'ok')
+        self.assertEqual(self.store.reset_player_assignments(3, self.key(3), self.key(2), 1, self.now), 'ok')
+        self.assertEqual(self.store.redraw_marked(self.store.redraw_snapshot(), 1, self.now), 'ok')
+        snapshot = self.store.redraw_snapshot()
+        self.assertEqual((snapshot['missing_outgoing'], snapshot['missing_incoming']), ((), ()))
+        self.assertEqual(self.edge(2)['recipient_id'], 4)
+        self.assertEqual(self.edge(4)['recipient_id'], 2)
+
+    def test_singleton_hole_splices_new_edge(self):
+        for user in (5, 6):
+            self.assertEqual(self.store.reset_player_assignments(user, None, None, 1, self.now), 'ok')
+        self.assertEqual(self.store.reassign_pair(1, 3, self.key(1), self.key(2), 1, self.now), 'ok')
+        unchanged = self.key(1), self.key(3), self.key(4)
+        self.assertEqual(self.store.redraw_marked(self.store.redraw_snapshot(), 1, self.now), 'ok')
+        self.assertEqual((self.key(1), self.key(3), self.key(4)), unchanged)
+        self.assertIn(self.edge(2)['recipient_id'], (5, 6))
+        self.assertEqual(self.store.redraw_snapshot()['missing_incoming'], ())
+        self.assertEqual(self.store.redraw_snapshot()['missing_outgoing'], ())
+
+    def test_reset_confirmed_stale_and_unmark(self):
+        first, incoming = self.key(1), self.key(4)
+        self.store.db.execute('UPDATE assignments SET received_at=? WHERE santa_id=4', (self.now.isoformat(),))
+        self.store.db.commit()
+        before = self.store.export_game()
+        self.assertEqual(self.store.reset_player_assignments(1, first, incoming, 1, self.now), 'invalid')
+        self.assertEqual(self.store.export_game(), before)
+        self.assertEqual(self.store.reset_player_assignments(1, first, (incoming[0], 99), 1, self.now), 'stale')
+        self.assertEqual(self.store.reset_player_assignments(5, None, None, 1, self.now), 'ok')
+        self.assertEqual(self.store.reset_player_assignments(5, None, None, 1, self.now), 'already')
+        snapshot = self.store.redraw_snapshot()
+        self.assertEqual(self.store.redraw_marked(snapshot, 1, self.now), 'too_few')
+        self.assertEqual(self.store.unmark_redraw(5, 1), 'ok')
+        self.assertEqual(self.store.redraw_marked(snapshot, 1, self.now), 'stale')
+        self.assertEqual(self.store.unmark_redraw(5, 1), 'invalid')
+        self.assertNotIn((5, 'redraw_marked', None), self.events())
+
+    def test_manual_pair_clears_marks_and_pending_notices(self):
+        for user in (5, 6):
+            self.assertEqual(self.store.reset_player_assignments(user, None, None, 1, self.now), 'ok')
+        self.assertEqual(self.store.reassign_pair(5, 6, None, None, 1, self.now), 'ok')
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], ())
+        self.assertFalse(any(kind == 'redraw_marked' for _, kind, _ in self.events()))
+
+    def test_failed_backup_and_unequal_gaps_roll_back(self):
+        for user in (5, 6):
+            self.assertEqual(self.store.reset_player_assignments(user, None, None, 1, self.now), 'ok')
+        snapshot = self.store.redraw_snapshot()
+        before = self.store.export_game()
+        with patch.object(self.store, 'export_game', side_effect=ValueError('too large')):
+            self.assertEqual(self.store.redraw_marked(snapshot, 1, self.now), 'backup_failed')
+        self.assertEqual(self.store.export_game(), before)
+        self.store.db.execute('UPDATE participants SET blocked_at=? WHERE user_id=1', (self.now.isoformat(),))
+        self.store.db.execute('DELETE FROM assignments WHERE santa_id=1')
+        self.store.db.commit()
+        before = self.store.export_game()
+        self.assertEqual(self.store.redraw_marked(self.store.redraw_snapshot(), 1, self.now), 'impossible')
+        self.assertEqual(self.store.export_game(), before)
+
+    def test_candidates_backup_old_import_and_lifecycle(self):
+        self.assertEqual(self.store.reset_player_assignments(5, None, None, 1, self.now), 'ok')
+        data = self.store.export_game()
+        restored = GameStore(':memory:')
+        self.addCleanup(restored.close)
+        restored.import_game(data)
+        self.assertEqual(restored.redraw_snapshot()['candidates'], (5,))
+        old = json.loads(data)
+        del old['tables']['redraw_candidates']
+        restored.import_game(json.dumps(old).encode())
+        self.assertEqual(restored.redraw_snapshot()['candidates'], ())
+        legacy_draw = GameStore(':memory:')
+        self.addCleanup(legacy_draw.close)
+        for user in (1, 2):
+            legacy_draw.save_profile(user, f'u{user}', '', '')
+        self.assertEqual(legacy_draw.draw(self.now), 'ok')
+        old_snapshot = json.loads(legacy_draw.db.execute('SELECT data FROM draw_backups').fetchone()[0])
+        del old_snapshot['tables']['redraw_candidates']
+        restored.import_game(json.dumps(old_snapshot).encode())
+        self.assertEqual(restored.redraw_snapshot()['candidates'], ())
+        self.assertTrue(self.store.exclude(5, 'rules', 1, self.now))
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], ())
+        self.assertEqual(self.store.reset_player_assignments(6, None, None, 1, self.now), 'ok')
+        self.assertTrue(self.store.finish(1, self.now))
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], ())
+        self.assertFalse(any(kind == 'redraw_marked' for _, kind, _ in self.events()))
+        self.assertTrue(self.store.reset(1, None))
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], ())
 
     def test_swap_changes_four_roles_and_invalidates_old_revision(self):
         first, second = self.key(1), self.key(3)
@@ -610,25 +675,24 @@ class ExchangeChangesTests(unittest.TestCase):
         self.assertTrue(self.store.update_player(2, 'wishes', 'later', 1, self.now))
         self.assertEqual(self.store.participant(2)['wishes'], 'later')
         self.assertEqual(self.events(), [])
-        self.assertEqual(self.store.add_late_player(9, 'u', edge['id'], 0, 1, self.now), 'closed')
+        self.assertEqual(self.store.add_unassigned_player(9, 'u', 1, self.now), 'closed')
         self.assertEqual(self.store.reassign_pair(1, 4, self.key(1), self.key(3), 1, self.now), 'closed')
 
-    def test_concurrent_revision_change_rejects_both_operations(self):
+    def test_concurrent_revision_change_rejects_reset(self):
         first, second = self.key(1), self.key(3)
+        incoming = self.key(4)
         self.assertTrue(self.store.gift_action('ready', first[0], 1, first[1], self.now))
         events = self.events()
         self.assertEqual(self.store.reassign_pair(1, 4, first, second, 1, self.now), 'stale')
-        self.assertEqual(self.store.add_late_player(7, 'user7', first[0], first[1], 1, self.now), 'stale')
-        self.assertIsNone(self.store.participant(7))
+        self.assertEqual(self.store.reset_player_assignments(1, first, incoming, 1, self.now), 'stale')
         self.assertEqual(self.events(), events)
-        self.assertEqual(self.store.add_late_player(7, 'user7', first[0], first[1] + 1, 1, self.now), 'ok')
-        self.assertEqual(self.store.participant(7)['username'], 'user7')
+        self.assertEqual(self.store.reset_player_assignments(1, self.key(1), incoming, 1, self.now), 'ok')
         self.assertNotIn((2, 'ready', first[0]), self.events())
 
     def test_exclusion_clears_pending_role_changes_and_backup_roundtrip(self):
         first, second = self.key(1), self.key(2)
         self.assertEqual(self.store.reassign_pair(1, 3, first, second, 1, self.now), 'ok')
-        self.assertEqual(self.store.add_late_player(7, 'user7', self.edge(1)['id'], 0, 1, self.now), 'ok')
+        self.assertEqual(self.store.add_unassigned_player(7, 'user7', 1, self.now), 'ok')
         self.assertTrue(self.store.save_profile(3, 'user3', 'new', '', self.now))
         backup = self.store.export_game()
         restored = GameStore(':memory:')
@@ -638,8 +702,7 @@ class ExchangeChangesTests(unittest.TestCase):
                          [event[1] for event in self.events()])
         self.assertTrue(self.store.exclude(7, 'rules', 1, self.now))
         self.assertNotIn('late_joined', [event[1] for event in self.events()])
-        self.assertFalse(any(event[1] in ('recipient_changed', 'santa_changed', 'profile_updated')
-                             and event[0] in (1, 3, 7) for event in self.events()))
+        self.assertEqual(self.store.redraw_snapshot()['candidates'], ())
 
 
 class ShutdownTests(unittest.IsolatedAsyncioTestCase):

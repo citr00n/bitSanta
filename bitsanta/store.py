@@ -8,7 +8,7 @@ import sqlite3
 BACKUP_MAX_BYTES = 20 * 1024 * 1024
 BACKUP_VERSION = 1
 BACKUP_TABLES = (
-    'game', 'participants', 'moderators', 'assignments', 'tickets',
+    'game', 'participants', 'moderators', 'assignments', 'redraw_candidates', 'tickets',
     'ticket_messages', 'ban_requests', 'draw_reminders', 'announcements', 'outbox',
 )
 SEQUENCE_TABLES = ('assignments', 'ban_requests', 'draw_reminders')
@@ -33,7 +33,7 @@ BACKUP_CHOICES = {
     'outbox': {'kind': ('draw', 'ready', 'unready', 'reveal', 'player_blocked',
                         'recipient_left', 'santa_left', 'ticket_staff', 'ticket_staff_photo',
                         'ban_request', 'draw_reminder', 'announcement', 'profile_updated',
-                        'recipient_changed', 'santa_changed', 'late_joined')},
+                        'recipient_changed', 'santa_changed', 'late_joined', 'redraw_marked')},
 }
 
 
@@ -73,10 +73,12 @@ def _validate_backup(data):
                              parse_constant=_invalid_constant)
         if (type(archive) is not dict or set(archive) != {'version', 'tables', 'sqlite_sequence'}
                 or type(archive['version']) is not int or archive['version'] != BACKUP_VERSION
-                or type(archive['tables']) is not dict or set(archive['tables']) != set(BACKUP_TABLES)
+                or type(archive['tables']) is not dict
+                or set(archive['tables']) not in (set(BACKUP_TABLES), set(BACKUP_TABLES) - {'redraw_candidates'})
                 or type(archive['sqlite_sequence']) is not dict
                 or not set(archive['sqlite_sequence']).issubset(SEQUENCE_TABLES)):
             raise ValueError('Invalid backup structure')
+        archive['tables'].setdefault('redraw_candidates', [])
         for value in archive['sqlite_sequence'].values():
             if type(value) is not int or not 0 <= value <= 2**63 - 1:
                 raise ValueError('Invalid sequence')
@@ -168,6 +170,9 @@ class GameStore:
                 ready INTEGER NOT NULL DEFAULT 0, revealed INTEGER NOT NULL DEFAULT 0,
                 received_at TEXT, revision INTEGER NOT NULL DEFAULT 0,
                 CHECK(santa_id <> recipient_id)
+            );
+            CREATE TABLE IF NOT EXISTS redraw_candidates (
+                user_id INTEGER PRIMARY KEY REFERENCES participants(user_id)
             );
             CREATE TABLE IF NOT EXISTS tickets (
                 id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('request','complaint')),
@@ -367,7 +372,7 @@ class GameStore:
                                 (target, kind, edge_id, timestamp))
         return outgoing, incoming
 
-    def add_late_player(self, user_id, username, edge_id, revision, round_id, now):
+    def add_unassigned_player(self, user_id, username, round_id, now):
         self.db.execute('BEGIN IMMEDIATE')
         try:
             game = self.game()
@@ -378,36 +383,167 @@ class GameStore:
                 self.db.rollback()
                 return 'closed'
             person = self.participant(user_id)
-            if person is not None and person['blocked_at'] is not None:
+            if person is not None and (person['blocked_at'] is not None
+                    or (person['withdrawn_at'] is not None and self.db.execute(
+                        'SELECT 1 FROM assignments WHERE santa_id=? OR recipient_id=?',
+                        (user_id, user_id)).fetchone())):
                 self.db.rollback()
                 return 'invalid'
             if person is not None and person['withdrawn_at'] is None:
                 self.db.rollback()
                 return 'exists'
-            edge = self.db.execute('''SELECT a.* FROM assignments a
-                JOIN participants s ON s.user_id=a.santa_id
-                JOIN participants r ON r.user_id=a.recipient_id
-                WHERE a.id=? AND s.blocked_at IS NULL AND s.withdrawn_at IS NULL
-                    AND r.blocked_at IS NULL AND r.withdrawn_at IS NULL''', (edge_id,)).fetchone()
-            if edge is None or edge['revision'] != revision:
-                self.db.rollback()
-                return 'stale'
-            if (edge['received_at'] is not None or user_id in (edge['santa_id'], edge['recipient_id'])
-                    or self.db.execute('SELECT 1 FROM assignments WHERE santa_id=? OR recipient_id=?',
-                                       (user_id, user_id)).fetchone()):
-                self.db.rollback()
-                return 'invalid'
             self.db.execute('''INSERT INTO participants(user_id,username,wishes,exclusions)
                 VALUES (?,?,'','') ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,
                 wishes='', exclusions='', withdrawn_at=NULL''', (user_id, username))
-            outgoing, _ = self._replace_edges(
-                [edge], [(edge['santa_id'], user_id), (user_id, edge['recipient_id'])], now)
-            # The new participant receives one combined welcome instead of two change events.
-            self.db.execute("DELETE FROM outbox WHERE target_id=? AND kind IN ('recipient_changed','santa_changed')",
+            self.db.execute('INSERT OR IGNORE INTO redraw_candidates(user_id) VALUES (?)', (user_id,))
+            self.db.execute("DELETE FROM outbox WHERE target_id=? AND kind IN ('late_joined','redraw_marked')",
                             (user_id,))
-            self.db.execute('INSERT INTO outbox(target_id,kind,assignment_id,not_before) VALUES (?,?,?,?)',
-                            (user_id, 'late_joined', outgoing[user_id],
-                             now.astimezone(timezone.utc).isoformat()))
+            self.db.execute('INSERT INTO outbox(target_id,kind,not_before) VALUES (?,?,?)',
+                            (user_id, 'late_joined', now.astimezone(timezone.utc).isoformat()))
+            self.db.commit()
+            return 'ok'
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def reset_player_assignments(self, user_id, expected_outgoing, expected_incoming, round_id, now):
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            game = self.game()
+            if game['round_id'] != round_id:
+                self.db.rollback()
+                return 'stale'
+            if not game['drawn_at'] or game['ended_at']:
+                self.db.rollback()
+                return 'closed'
+            person = self.participant(user_id)
+            if person is None or person['blocked_at'] is not None or person['withdrawn_at'] is not None:
+                self.db.rollback()
+                return 'invalid'
+            outgoing = self.db.execute('SELECT * FROM assignments WHERE santa_id=?', (user_id,)).fetchone()
+            incoming = self.db.execute('SELECT * FROM assignments WHERE recipient_id=?', (user_id,)).fetchone()
+            identity = lambda edge: (edge['id'], edge['revision']) if edge is not None else None
+            if identity(outgoing) != expected_outgoing or identity(incoming) != expected_incoming:
+                self.db.rollback()
+                return 'stale'
+            if any(edge['received_at'] is not None for edge in (outgoing, incoming) if edge):
+                self.db.rollback()
+                return 'invalid'
+            if not outgoing and not incoming and self.db.execute(
+                    'SELECT 1 FROM redraw_candidates WHERE user_id=?', (user_id,)).fetchone():
+                self.db.rollback()
+                return 'already'
+            self._replace_edges([edge for edge in (outgoing, incoming) if edge], [], now)
+            self.db.execute('INSERT OR IGNORE INTO redraw_candidates(user_id) VALUES (?)', (user_id,))
+            self.db.execute("""DELETE FROM outbox WHERE target_id=? AND kind IN
+                ('recipient_changed','santa_changed','redraw_marked')""", (user_id,))
+            self.db.execute('INSERT INTO outbox(target_id,kind,not_before) VALUES (?,?,?)',
+                            (user_id, 'redraw_marked', now.astimezone(timezone.utc).isoformat()))
+            self.db.commit()
+            return 'ok'
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def unmark_redraw(self, user_id, round_id):
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            game = self.game()
+            if game['round_id'] != round_id:
+                self.db.rollback()
+                return 'stale'
+            if not game['drawn_at'] or game['ended_at']:
+                self.db.rollback()
+                return 'closed'
+            cursor = self.db.execute('DELETE FROM redraw_candidates WHERE user_id=?', (user_id,))
+            if not cursor.rowcount:
+                self.db.rollback()
+                return 'invalid'
+            self.db.execute("DELETE FROM outbox WHERE target_id=? AND kind='redraw_marked'", (user_id,))
+            self.db.commit()
+            return 'ok'
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def redraw_snapshot(self):
+        active = "p.blocked_at IS NULL AND p.withdrawn_at IS NULL"
+        candidates = tuple(row[0] for row in self.db.execute(
+            f'''SELECT p.user_id FROM participants p JOIN redraw_candidates c ON c.user_id=p.user_id
+                WHERE {active} ORDER BY p.user_id'''))
+        missing_outgoing = tuple(row[0] for row in self.db.execute(
+            f'''SELECT p.user_id FROM participants p WHERE {active} AND NOT EXISTS
+                (SELECT 1 FROM assignments a WHERE a.santa_id=p.user_id) ORDER BY p.user_id'''))
+        missing_incoming = tuple(row[0] for row in self.db.execute(
+            f'''SELECT p.user_id FROM participants p WHERE {active} AND NOT EXISTS
+                (SELECT 1 FROM assignments a WHERE a.recipient_id=p.user_id) ORDER BY p.user_id'''))
+        return {'candidates': candidates, 'missing_outgoing': missing_outgoing,
+                'missing_incoming': missing_incoming}
+
+    def redraw_marked(self, expected_snapshot, round_id, now):
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            game = self.game()
+            if game['round_id'] != round_id:
+                self.db.rollback()
+                return 'stale'
+            if not game['drawn_at'] or game['ended_at']:
+                self.db.rollback()
+                return 'closed'
+            snapshot = self.redraw_snapshot()
+            if snapshot != expected_snapshot:
+                self.db.rollback()
+                return 'stale'
+            candidates = snapshot['candidates']
+            if self.db.execute('SELECT COUNT(*) FROM redraw_candidates').fetchone()[0] != len(candidates):
+                self.db.rollback()
+                return 'invalid'
+            if len(candidates) < 2:
+                self.db.rollback()
+                return 'too_few'
+            marked = set(candidates)
+            outgoing, incoming = snapshot['missing_outgoing'], snapshot['missing_incoming']
+            if not marked.issubset(outgoing) or not marked.issubset(incoming):
+                self.db.rollback()
+                return 'invalid'
+            if len(outgoing) != len(incoming):
+                self.db.rollback()
+                return 'impossible'
+            senders = [user for user in outgoing if user not in marked]
+            recipients = [user for user in incoming if user not in marked]
+            shuffled = list(candidates)
+            random.SystemRandom().shuffle(shuffled)
+            pairs = [(user, shuffled[(index + 1) % len(shuffled)])
+                     for index, user in enumerate(shuffled)]
+            if len(senders) == 1 and senders == recipients:
+                santa, recipient = pairs.pop(0)
+                pairs.extend(((santa, senders[0]), (senders[0], recipient)))
+            else:
+                conflicts = [i for i, (s, r) in enumerate(zip(senders, recipients)) if s == r]
+                if len(conflicts) == 1:
+                    if len(senders) == 1:
+                        self.db.rollback()
+                        return 'impossible'
+                    conflicts.append(0 if conflicts[0] else 1)
+                if conflicts:
+                    values = [recipients[i] for i in conflicts]
+                    for index, value in zip(conflicts, values[1:] + values[:1]):
+                        recipients[index] = value
+                pairs.extend(zip(senders, recipients))
+            self._replace_edges([], pairs, now)
+            remaining = self.redraw_snapshot()
+            if remaining['missing_outgoing'] or remaining['missing_incoming']:
+                self.db.rollback()
+                return 'impossible'
+            self.db.execute('DELETE FROM redraw_candidates')
+            self.db.execute("DELETE FROM outbox WHERE kind='redraw_marked'")
+            try:
+                backup = self.export_game()
+            except ValueError:
+                self.db.rollback()
+                return 'backup_failed'
+            self.db.execute('INSERT INTO draw_backups(round_id,data,not_before) VALUES (?,?,?)',
+                            (round_id, backup, now.astimezone(timezone.utc).isoformat()))
             self.db.commit()
             return 'ok'
         except BaseException:
@@ -452,6 +588,10 @@ class GameStore:
                     if all(p['blocked_at'] is None and p['withdrawn_at'] is None for p in (s, r)):
                         pairs.append((other_santa, other_recipient))
             self._replace_edges(edges, pairs, now)
+            assigned = {user for pair in pairs for user in pair}
+            self.db.executemany('DELETE FROM redraw_candidates WHERE user_id=?', ((user,) for user in assigned))
+            self.db.executemany("DELETE FROM outbox WHERE target_id=? AND kind='redraw_marked'",
+                                ((user,) for user in assigned))
             self.db.commit()
             return 'ok'
         except BaseException:
@@ -626,6 +766,7 @@ class GameStore:
             missing = int(bool(count_missing and outgoing and outgoing['received_at'] is None))
             self.db.execute('UPDATE participants SET blocked_at=?, block_reason=?, ban_missing=? WHERE user_id=?',
                             (timestamp, reason, missing, user_id))
+            self.db.execute('DELETE FROM redraw_candidates WHERE user_id=?', (user_id,))
             self.db.execute("DELETE FROM outbox WHERE target_id=? AND kind='draw_reminder'", (user_id,))
             self.db.execute('DELETE FROM draw_reminders WHERE user_id=? AND delivered=0', (user_id,))
             self.db.execute('''UPDATE ban_requests SET resolved_at=?, resolution='approved'
@@ -643,7 +784,7 @@ class GameStore:
                     self.db.execute('DELETE FROM assignments WHERE id=?', (edge['id'],))
             self.db.execute("""DELETE FROM outbox WHERE target_id=?
                 AND kind IN ('draw','ready','unready','reveal','profile_updated',
-                             'recipient_changed','santa_changed','late_joined')""", (user_id,))
+                             'recipient_changed','santa_changed','late_joined','redraw_marked')""", (user_id,))
             santa = incoming['santa_id'] if incoming else None
             recipient = outgoing['recipient_id'] if outgoing and not game['ended_at'] else None
             santa_active = santa is not None and self.participant(santa)['blocked_at'] is None
@@ -778,7 +919,8 @@ class GameStore:
                 return False
             self.db.execute('UPDATE game SET ended_at=? WHERE id=1', (now.astimezone(timezone.utc).isoformat(),))
             self.db.execute("""DELETE FROM outbox WHERE kind IN
-                ('draw','ready','unready','reveal','profile_updated','recipient_changed','santa_changed','late_joined')""")
+                ('draw','ready','unready','reveal','profile_updated','recipient_changed','santa_changed','late_joined','redraw_marked')""")
+            self.db.execute('DELETE FROM redraw_candidates')
             self.db.commit()
             return True
         except BaseException:
@@ -791,7 +933,7 @@ class GameStore:
             if self.game()['round_id'] != round_id:
                 self.db.rollback()
                 return False
-            for table in ('outbox', 'announcements', 'draw_reminders', 'ban_requests', 'ticket_messages', 'tickets', 'assignments', 'participants'):
+            for table in ('outbox', 'announcements', 'draw_reminders', 'ban_requests', 'ticket_messages', 'tickets', 'assignments', 'redraw_candidates', 'participants'):
                 self.db.execute(f'DELETE FROM {table}')
             retired = draw_at.astimezone(timezone.utc).isoformat() if draw_at is not None else self.game()['retired_draw_at']
             self.db.execute('''UPDATE game SET round_id=round_id+1, drawn_at=NULL,
